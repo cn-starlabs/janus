@@ -1,5 +1,7 @@
 """Addon RNA properties."""
 
+from pathlib import Path
+
 import bpy
 
 
@@ -120,7 +122,7 @@ class JanusSceneProperties(bpy.types.PropertyGroup):
     sim_output_dir: bpy.props.StringProperty(
         name="Sim Output Dir",
         subtype="DIR_PATH",
-        default="/home/pana/janus/output",
+        default=str(Path.home() / "janus" / "output"),
     )
     sim_kernel: bpy.props.EnumProperty(
         name="Solver Kernel",

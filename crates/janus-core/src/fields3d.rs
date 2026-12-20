@@ -18,7 +18,7 @@
 
 /// Cell-centered macroscopic (moment) fields over a `Grid3D`, SoA layout,
 /// full 3-component momentum/heat-flux (unlike `MacroFields`'s 2-component
-/// + reduced-`h` scheme, since a genuine 3D *physical-space* solver has no
+/// and reduced-`h` scheme, since a genuine 3D *physical-space* solver has no
 /// need to reduce out a velocity-space direction — all 3 velocity
 /// components are physically resolved directions here, not a DVM reduction
 /// artifact). `energy` remains a scalar (total energy per volume).

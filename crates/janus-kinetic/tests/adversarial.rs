@@ -44,7 +44,7 @@ fn init_uniform(solver: &mut DugksSolver, rho: f64, u: [f64; 2], t: f64) {
     solver.update_moments();
 }
 
-/// 1. Strong shock (high Mach number) positivity stress test: initialize a
+/// Strong shock (high Mach number) positivity stress test: initialize a
 /// severe density/pressure/temperature jump (Mach-number-equivalent ratio
 /// far beyond the classic Sod tube: rho ratio 1000x, temperature ratio
 /// 100x) on a periodic domain and run enough steps to pass the shock
@@ -129,7 +129,7 @@ fn strong_shock_stays_positive_and_finite() {
     }
 }
 
-/// 2. Near-vacuum cell test: a cell with density many orders of magnitude
+/// Near-vacuum cell test: a cell with density many orders of magnitude
 /// below its neighbors (a near-vacuum pocket) must not produce NaN/Inf
 /// (division-by-zero in temperature/pressure/relaxation-time formulas is
 /// the classic failure mode) and must not go negative. Tolerance: exact
@@ -179,7 +179,7 @@ fn near_vacuum_cell_does_not_blow_up() {
     }
 }
 
-/// 3. Extreme Kn=0.001 (continuum-like) conservation to floating-point
+/// Extreme Kn=0.001 (continuum-like) conservation to floating-point
 /// tolerance: a dense, high-collision-frequency (small mu_ref -> small tau
 /// -> Kn << 1) periodic UGKWP run must conserve mass/momentum/energy to
 /// near machine precision (tight tolerance, since this is a structural
@@ -218,7 +218,7 @@ fn extreme_continuum_kn_conserves_to_near_machine_precision() {
     );
 }
 
-/// 3b. Extreme Kn=100 (free-molecular-like) conservation: force the particle
+/// Extreme Kn=100 (free-molecular-like) conservation: force the particle
 /// path in every cell (`kn_threshold = 0.0`, mirroring the existing
 /// `coupled::tests::combined_wave_particle_conserves_...` unit test's
 /// technique) with a very large `mu_ref` (huge tau -> Kn >> 1, free-
@@ -287,7 +287,7 @@ fn init_uniform_ugkwp(solver: &mut UgkwpSolver, rho: f64, u: [f64; 2], t: f64) {
     solver.wave.update_moments();
 }
 
-/// 4. Wall-bounded rarefied flow: temperature-jump / thermal-creep sanity
+/// Wall-bounded rarefied flow: temperature-jump / thermal-creep sanity
 /// check. Two stationary diffuse walls at DIFFERENT temperatures (no
 /// tangential wall motion) in a rarefied (low density, hence large Kn) gap.
 /// Classical rarefied-gas-dynamics result (Kennard, "Kinetic Theory of
@@ -348,17 +348,17 @@ fn wall_bounded_rarefied_flow_shows_temperature_jump() {
     let r_gas = solver.wave.gas_r;
     let dof = janus_kinetic::maxwellian::DOF;
     let mut t_profile = vec![0.0; ny];
-    for j in 0..ny {
+    for (j, temperature) in t_profile.iter_mut().enumerate() {
         let mut sum = 0.0;
         for i in 0..nx {
             let c = solver.wave.grid.idx(i, j);
             sum += solver.wave.fields.temperature(c, r_gas, dof);
         }
-        t_profile[j] = sum / nx as f64;
+        *temperature = sum / nx as f64;
         assert!(
-            t_profile[j].is_finite() && t_profile[j] > 0.0,
+            temperature.is_finite() && *temperature > 0.0,
             "T[{j}] invalid: {}",
-            t_profile[j]
+            *temperature
         );
     }
 
@@ -380,7 +380,7 @@ fn wall_bounded_rarefied_flow_shows_temperature_jump() {
     );
 }
 
-/// 5. Diatomic gamma end-to-end check (Part 2 cross-reference): the unit
+/// Diatomic gamma end-to-end check (Part 2 cross-reference): the unit
 /// tests in `maxwellian.rs`/`collision.rs`/`particles.rs` already verify
 /// gamma=7/5 at the equilibrium-moment, collision-operator, and particle-
 /// sampling level individually; this integration-level test re-derives the
@@ -413,7 +413,7 @@ fn diatomic_gas_model_gamma_matches_gh_reduction() {
     );
 }
 
-/// 6. Spectral-collision H-theorem test: relative entropy (negative
+/// Spectral-collision H-theorem test: relative entropy (negative
 /// Boltzmann H-functional) must be non-increasing under repeated
 /// application of the fast-spectral collision operator (the discrete
 /// analogue of the H-theorem, `dH/dt <= 0`, `H = \int f ln(f) dv`). We
@@ -435,11 +435,11 @@ fn spectral_collision_h_theorem_entropy_nonincreasing() {
     let r_gas = 287.0;
     let n = grid.ntotal();
     let mut f = vec![0.0; n];
-    for i in 0..n {
+    for (i, value) in f.iter_mut().enumerate() {
         let v = grid.velocity_at(i);
         // Perturb away from equilibrium (anisotropic, non-Maxwellian modulation).
         let base = janus_kinetic::maxwellian3d::maxwellian_3d(rho, u, t, r_gas, v);
-        f[i] = base * (1.0 + 0.3 * (v[0] * 0.002).sin() * (v[1] * 0.0015).cos());
+        *value = base * (1.0 + 0.3 * (v[0] * 0.002).sin() * (v[1] * 0.0015).cos());
     }
 
     // Check the H-theorem directly in its exact continuous form:
@@ -461,7 +461,7 @@ fn spectral_collision_h_theorem_entropy_nonincreasing() {
     );
 }
 
-/// 7. 2D-vs-3D consistency on a symmetric setup: a Couette-like shear case
+/// 2D-vs-3D consistency on a symmetric setup: a Couette-like shear case
 /// run through the 2D (g,h)-reduced solver and an equivalent thin-slab 3D
 /// solver (nz=1, periodic in z) must agree on the resulting velocity
 /// profile within discretization tolerance -- both discretize the same

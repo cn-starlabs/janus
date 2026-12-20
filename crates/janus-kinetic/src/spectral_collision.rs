@@ -374,11 +374,11 @@ mod tests {
         let mut op = FastSpectralCollision::new(grid.clone(), 0.0, 6);
         let n = grid.ntotal();
         let mut f = vec![0.0; n];
-        for i in 0..n {
+        for (i, value) in f.iter_mut().enumerate() {
             let v = grid.velocity_at(i);
             // Unit-mass, unit-temperature Maxwellian (R*T = 1), zero bulk velocity.
             let v2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-            f[i] = (2.0 * std::f64::consts::PI).powf(-1.5) * (-v2 / 2.0).exp();
+            *value = (2.0 * std::f64::consts::PI).powf(-1.5) * (-v2 / 2.0).exp();
         }
         let mut q = vec![0.0; n];
         op.apply_to_distribution(&f, &mut q);
@@ -401,11 +401,11 @@ mod tests {
         let mut op = FastSpectralCollision::new(grid.clone(), 1.0, 6);
         let n = grid.ntotal();
         let mut f = vec![0.0; n];
-        for i in 0..n {
+        for (i, value) in f.iter_mut().enumerate() {
             let v = grid.velocity_at(i);
             let c = [v[0] - 0.5, v[1] + 0.3, v[2]];
             let c2 = c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
-            f[i] = (2.0 * std::f64::consts::PI).powf(-1.5)
+            *value = (2.0 * std::f64::consts::PI).powf(-1.5)
                 * (-c2 / 2.0).exp()
                 * (1.0 + 0.1 * (v[0]).sin());
         }
@@ -417,13 +417,13 @@ mod tests {
         let mut mass_q = 0.0;
         let mut mom_q = [0.0; 3];
         let mut en_q = 0.0;
-        for i in 0..n {
+        for (i, &rate) in q.iter().enumerate() {
             let v = grid.velocity_at(i);
-            mass_q += q[i];
-            mom_q[0] += q[i] * v[0];
-            mom_q[1] += q[i] * v[1];
-            mom_q[2] += q[i] * v[2];
-            en_q += 0.5 * q[i] * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            mass_q += rate;
+            mom_q[0] += rate * v[0];
+            mom_q[1] += rate * v[1];
+            mom_q[2] += rate * v[2];
+            en_q += 0.5 * rate * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
         }
         mass_q *= dv3;
         for m in mom_q.iter_mut() {
@@ -452,12 +452,12 @@ mod tests {
         let n = grid.ntotal();
         // Non-equilibrium two-stream distribution.
         let mut f = vec![0.0; n];
-        for i in 0..n {
+        for (i, value) in f.iter_mut().enumerate() {
             let v = grid.velocity_at(i);
             let a2 = (v[0] - 1.0).powi(2) + v[1] * v[1] + v[2] * v[2];
             let b2 = (v[0] + 1.2).powi(2) + (v[1] - 0.3).powi(2) + v[2] * v[2];
             let m = (2.0 * std::f64::consts::PI).powf(-1.5);
-            f[i] = (m * (-a2 / 2.0).exp() + 0.8 * m * (-b2 / 1.6).exp()).max(1e-300);
+            *value = (m * (-a2 / 2.0).exp() + 0.8 * m * (-b2 / 1.6).exp()).max(1e-300);
         }
         let mut q = vec![0.0; n];
         op.apply_to_distribution(&f, &mut q);

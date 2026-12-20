@@ -306,7 +306,7 @@ impl SimulationCase {
         check_distribution_budget(cells, n * n, scheme, self.max_distribution_mib)?;
         let (nodes, weights) = match vg.quadrature {
             Quadrature::Simpson => {
-                if n % 2 == 0 {
+                if n.is_multiple_of(2) {
                     return Err("Simpson n_per_dim must be odd".into());
                 }
                 positive("v_max", vg.v_max)?;

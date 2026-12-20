@@ -3,11 +3,10 @@
 Performance profiling: Euler vs RK2 vs RK4 time integrators via live FFI.
 
 Usage:
-    python3 scripts/benchmark_schemes.py [--steps N] [--nx N] [--ny N] [--output report.json]
+    python3 scripts/benchmark_schemes.py [--steps N] [--nx N] [--ny N] [--output report.html] [--json report.json]
 
-Measures wall-clock time per solver step for each scheme, verifies RK4 takes
-roughly 3× more steps internally (3 extra flux evaluations vs Euler), and
-reports mean / median / p95 timings.
+Reports mean, median and p95 wall-clock time per step. Euler, RK2 and RK4
+use one, two and four kinetic updates per step respectively.
 """
 
 from __future__ import annotations

@@ -131,7 +131,7 @@ impl VelocityGrid2D {
 
     /// Legacy composite-Simpson tensor-product velocity grid on
     /// `[-vmax, vmax]^2` with `n_per_axis` points per axis (must be odd and
-    /// >= 3). See module docs: `gauss_hermite` is the preferred quadrature
+    /// at least 3). See module docs: `gauss_hermite` is the preferred quadrature
     /// for new code; this remains for existing call sites.
     pub fn simpson(vmax: f64, n_per_axis: usize) -> (Vec<[f64; 2]>, Vec<f64>) {
         assert!(
@@ -197,8 +197,8 @@ fn probabilists_gauss_hermite_nodes(n: usize) -> (Vec<f64>, Vec<f64>) {
     // term), off-diagonal beta_k = sqrt(k) for k = 1..=n-1.
     let mut diag = vec![0.0f64; n];
     let mut offdiag = vec![0.0f64; n]; // offdiag[k] connects diag[k-1]-diag[k]; offdiag[0] unused
-    for k in 1..n {
-        offdiag[k] = (k as f64).sqrt();
+    for (k, beta) in offdiag.iter_mut().enumerate().skip(1) {
+        *beta = (k as f64).sqrt();
     }
     // Eigenvector matrix, initialized to identity; QL accumulates rotations
     // into it so column k becomes the k-th eigenvector.
@@ -309,7 +309,7 @@ fn tridiagonal_ql_implicit(d: &mut [f64], e: &mut [f64], z: &mut [f64], n: usize
                 }
                 i -= 1;
             }
-            if r == 0.0 && (m as isize) - 1 >= l as isize {
+            if r == 0.0 && m > l {
                 continue;
             }
             d[l] -= p;

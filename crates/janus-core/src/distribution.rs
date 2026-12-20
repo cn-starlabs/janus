@@ -47,11 +47,7 @@ impl Distribution {
 
     #[inline]
     pub fn ncells(&self) -> usize {
-        if self.nv == 0 {
-            0
-        } else {
-            self.f.len() / self.nv
-        }
+        self.f.len().checked_div(self.nv).unwrap_or(0)
     }
 
     #[inline]
@@ -155,11 +151,7 @@ impl Distribution3D {
 
     #[inline]
     pub fn ncells(&self) -> usize {
-        if self.nv == 0 {
-            0
-        } else {
-            self.f.len() / self.nv
-        }
+        self.f.len().checked_div(self.nv).unwrap_or(0)
     }
 
     #[inline]

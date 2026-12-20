@@ -118,9 +118,9 @@ fn fast_spectral_collision_conserves_mass_on_bkw_state() {
     let k0 = 0.5;
     let n = grid.ntotal();
     let mut f = vec![0.0; n];
-    for i in 0..n {
+    for (i, value) in f.iter_mut().enumerate() {
         let v = grid.velocity_at(i);
-        f[i] = bkw_f(v, k0);
+        *value = bkw_f(v, k0);
     }
     let mut q = vec![0.0; n];
     op.apply_to_distribution(&f, &mut q);

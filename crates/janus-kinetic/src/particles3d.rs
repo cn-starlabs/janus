@@ -123,10 +123,10 @@ impl Particles3D {
         } else {
             [0.0, 0.0, 0.0]
         };
-        for i in start..end {
-            self.vel[i][0] += u[0] - mean_u[0];
-            self.vel[i][1] += u[1] - mean_u[1];
-            self.vel[i][2] += u[2] - mean_u[2];
+        for velocity in &mut self.vel[start..end] {
+            velocity[0] += u[0] - mean_u[0];
+            velocity[1] += u[1] - mean_u[1];
+            velocity[2] += u[2] - mean_u[2];
         }
         let mut e2 = 0.0;
         for i in start..end {
@@ -140,13 +140,13 @@ impl Particles3D {
         let target_internal_e2 = rho_vol * crate::maxwellian3d::DOF * r_gas * t;
         if e2 > 1e-300 {
             let scale = (target_internal_e2 / e2).sqrt();
-            for i in start..end {
-                let cx = (self.vel[i][0] - u[0]) * scale;
-                let cy = (self.vel[i][1] - u[1]) * scale;
-                let cz = (self.vel[i][2] - u[2]) * scale;
-                self.vel[i][0] = u[0] + cx;
-                self.vel[i][1] = u[1] + cy;
-                self.vel[i][2] = u[2] + cz;
+            for velocity in &mut self.vel[start..end] {
+                let cx = (velocity[0] - u[0]) * scale;
+                let cy = (velocity[1] - u[1]) * scale;
+                let cz = (velocity[2] - u[2]) * scale;
+                velocity[0] = u[0] + cx;
+                velocity[1] = u[1] + cy;
+                velocity[2] = u[2] + cz;
             }
         }
     }
@@ -171,8 +171,8 @@ impl Particles3D {
         out_indices: &mut Vec<usize>,
     ) {
         out_indices.clear();
-        for i in 0..self.len() {
-            let tau = tau_of_cell(self.cell[i]).max(1e-300);
+        for (i, &cell) in self.cell.iter().enumerate() {
+            let tau = tau_of_cell(cell).max(1e-300);
             let p_collide = 1.0 - (-dt / tau).exp();
             if rng.uniform() < p_collide {
                 out_indices.push(i);

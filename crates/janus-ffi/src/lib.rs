@@ -1,8 +1,8 @@
 //! C-ABI exports for Blender / Python (`ctypes`) integration.
 //!
-//! All functions are single-threaded: one handle must not be used concurrently
-//! from multiple threads. Blender's addon runs the solver on a worker thread and
-//! only reads field pointers on the main thread between steps.
+//! Serialize access to each solver handle. Blender advances the solver on
+//! timer callbacks and reads field views between steps. Copy borrowed data
+//! before advancing, exporting or destroying the solver.
 
 use janus_core::config::CaseConfig;
 use janus_io::writer::{FieldData, NamedField, ParticleBlock};
@@ -138,14 +138,19 @@ pub extern "C" fn janus_last_error() -> *const c_char {
     })
 }
 
-/// Create a solver from a UTF-8 JSON blob (see `SolverCreateJson`). Returns null on error.
+/// Create a solver from UTF-8 case JSON. Returns null on error.
+///
+/// # Safety
+/// A non-null config_json must point to a readable, NUL-terminated string
+/// that remains valid and unchanged for this call.
 #[no_mangle]
-pub extern "C" fn janus_solver_create(config_json: *const c_char) -> *mut SolverHandle {
+pub unsafe extern "C" fn janus_solver_create(config_json: *const c_char) -> *mut SolverHandle {
     clear_error();
     if config_json.is_null() {
         set_error("config_json is null");
         return ptr::null_mut();
     }
+    // SAFETY: The checked pointer references the caller’s NUL-terminated JSON.
     let json_str = unsafe {
         match CStr::from_ptr(config_json).to_str() {
             Ok(s) => s,
@@ -172,9 +177,14 @@ pub extern "C" fn janus_solver_create(config_json: *const c_char) -> *mut Solver
 }
 
 /// Destroy a solver handle created by `janus_solver_create`.
+///
+/// # Safety
+/// A non-null handle must come from janus_solver_create and still be owned
+/// by the caller. End all borrows first and never use the handle again.
 #[no_mangle]
-pub extern "C" fn janus_solver_destroy(handle: *mut SolverHandle) {
+pub unsafe extern "C" fn janus_solver_destroy(handle: *mut SolverHandle) {
     if !handle.is_null() {
+        // SAFETY: The caller transfers ownership of this live Box exactly once.
         unsafe {
             drop(Box::from_raw(handle));
         }
@@ -182,8 +192,12 @@ pub extern "C" fn janus_solver_destroy(handle: *mut SolverHandle) {
 }
 
 /// Advance one time step. Returns 0 on success, -1 on error.
+///
+/// # Safety
+/// A non-null handle must point to a live, exclusively accessible solver.
+/// End all field borrows before stepping.
 #[no_mangle]
-pub extern "C" fn janus_solver_step(handle: *mut SolverHandle, dt: f64) -> c_int {
+pub unsafe extern "C" fn janus_solver_step(handle: *mut SolverHandle, dt: f64) -> c_int {
     clear_error();
     if handle.is_null() {
         set_error("handle is null");
@@ -193,24 +207,34 @@ pub extern "C" fn janus_solver_step(handle: *mut SolverHandle, dt: f64) -> c_int
         set_error("dt must be positive");
         return -1;
     }
+    // SAFETY: The checked handle is live and exclusively accessible.
     let h = unsafe { &mut *handle };
     h.solver.step(dt, &h.config.bcs);
     0
 }
 
 /// CFL-limited timestep suggestion.
+///
+/// # Safety
+/// A non-null handle must point to a live solver with no concurrent mutation.
 #[no_mangle]
-pub extern "C" fn janus_solver_cfl_dt(handle: *const SolverHandle, cfl: f64) -> f64 {
+pub unsafe extern "C" fn janus_solver_cfl_dt(handle: *const SolverHandle, cfl: f64) -> f64 {
     if handle.is_null() || !cfl.is_finite() || cfl <= 0.0 {
         return 0.0;
     }
+    // SAFETY: The checked handle is live and shared for this call.
     let h = unsafe { &*handle };
     h.solver.wave.cfl_dt(cfl)
 }
 
 /// Fill grid metadata. Returns 0 on success.
+///
+/// # Safety
+/// A non-null handle must point to a live solver with no concurrent mutation.
+/// A non-null out must point to writable, aligned JanusGridInfo storage
+/// that does not overlap the solver.
 #[no_mangle]
-pub extern "C" fn janus_solver_grid_info(
+pub unsafe extern "C" fn janus_solver_grid_info(
     handle: *const SolverHandle,
     out: *mut JanusGridInfo,
 ) -> c_int {
@@ -219,8 +243,10 @@ pub extern "C" fn janus_solver_grid_info(
         set_error("handle or out is null");
         return -1;
     }
+    // SAFETY: The checked handle is live and shared for this call.
     let h = unsafe { &*handle };
     let g = h.solver.wave.grid;
+    // SAFETY: The checked output is aligned, writable and disjoint from the inputs.
     unsafe {
         *out = JanusGridInfo {
             nx: g.nx,
@@ -236,13 +262,20 @@ pub extern "C" fn janus_solver_grid_info(
 }
 
 /// Set time integrator: 0 = Euler, 1 = RK2, 2 = RK4. Returns 0 on success.
+///
+/// # Safety
+/// A non-null handle must point to a live, exclusively accessible solver.
 #[no_mangle]
-pub extern "C" fn janus_solver_set_scheme(handle: *mut SolverHandle, scheme: c_int) -> c_int {
+pub unsafe extern "C" fn janus_solver_set_scheme(
+    handle: *mut SolverHandle,
+    scheme: c_int,
+) -> c_int {
     clear_error();
     if handle.is_null() {
         set_error("handle is null");
         return -1;
     }
+    // SAFETY: The checked handle is live and exclusively accessible.
     let h = unsafe { &mut *handle };
     let selected = match scheme {
         0 => TimeScheme::Euler,
@@ -269,9 +302,16 @@ pub extern "C" fn janus_solver_set_scheme(handle: *mut SolverHandle, scheme: c_i
 }
 
 /// Zero-copy view of a named cell field (`rho`, `mom_x`, `mom_y`, `energy`, `kn_loc`, `temperature`, `p_free`, `particle_count_density`).
-/// Pointers are valid until the next `janus_solver_step` or `janus_solver_destroy`.
+/// Copy the read-only view before another call that can modify the solver or its scratch buffers.
+///
+/// # Safety
+/// A non-null handle must point to a live, exclusively accessible solver.
+/// A non-null name must be a readable NUL-terminated string for this call.
+/// A non-null out must be writable, aligned JanusFieldView storage.
+/// Keep these buffers disjoint from each other and the solver. Do not
+/// write through or free the returned pointer. End borrows before mutation.
 #[no_mangle]
-pub extern "C" fn janus_solver_field_view(
+pub unsafe extern "C" fn janus_solver_field_view(
     handle: *const SolverHandle,
     name: *const c_char,
     out: *mut JanusFieldView,
@@ -281,7 +321,9 @@ pub extern "C" fn janus_solver_field_view(
         set_error("handle, name, or out is null");
         return -1;
     }
+    // SAFETY: The caller grants exclusive access including mutable scratch space.
     let h = unsafe { &mut *(handle as *mut SolverHandle) };
+    // SAFETY: The checked name is a readable C string for this call.
     let name_str = unsafe {
         match CStr::from_ptr(name).to_str() {
             Ok(s) => s,
@@ -338,6 +380,7 @@ pub extern "C" fn janus_solver_field_view(
             return -1;
         }
     };
+    // SAFETY: The checked output is aligned, writable and disjoint from the inputs.
     unsafe {
         *out = JanusFieldView { data: ptr, len };
     }
@@ -345,8 +388,13 @@ pub extern "C" fn janus_solver_field_view(
 }
 
 /// Write the current state to a `.jvtk` file. Returns 0 on success.
+///
+/// # Safety
+/// A non-null handle must point to a live, exclusively accessible solver.
+/// A non-null path must be a readable NUL-terminated string, separate
+/// from solver storage and valid throughout this call.
 #[no_mangle]
-pub extern "C" fn janus_solver_write_jvtk(
+pub unsafe extern "C" fn janus_solver_write_jvtk(
     handle: *const SolverHandle,
     path: *const c_char,
     time: f64,
@@ -357,7 +405,9 @@ pub extern "C" fn janus_solver_write_jvtk(
         set_error("handle or path is null");
         return -1;
     }
+    // SAFETY: The caller grants exclusive access including mutable scratch space.
     let h = unsafe { &mut *(handle as *mut SolverHandle) };
+    // SAFETY: The checked path is a readable C string for this call.
     let path_str = unsafe {
         match CStr::from_ptr(path).to_str() {
             Ok(s) => s,
@@ -452,7 +502,7 @@ pub extern "C" fn janus_solver_write_jvtk(
         },
     ];
 
-    let particle_bytes = if h.solver.particles.len() > 0 {
+    let particle_bytes = if !h.solver.particles.is_empty() {
         let n = h.solver.particles.len();
         let mut bytes = Vec::with_capacity(n * 40);
         for i in 0..n {
@@ -518,7 +568,8 @@ mod tests {
 
     #[test]
     fn default_json_creates_live_solver_and_reuses_temperature_storage() {
-        let handle = janus_solver_create(janus_default_case_json());
+        // SAFETY: The thread-local default string stays valid during creation.
+        let handle = unsafe { janus_solver_create(janus_default_case_json()) };
         assert!(!handle.is_null());
         let mut view = JanusFieldView {
             data: ptr::null(),
@@ -526,7 +577,8 @@ mod tests {
         };
         let temperature = c"temperature";
         assert_eq!(
-            janus_solver_field_view(handle, temperature.as_ptr(), &mut view),
+            // SAFETY: The solver is live, the name is static and view is writable.
+            unsafe { janus_solver_field_view(handle, temperature.as_ptr(), &mut view) },
             0
         );
         assert_eq!(view.len, 400);
@@ -534,12 +586,15 @@ mod tests {
         // SAFETY: the live handle owns 400 initialized cell values.
         assert!((unsafe { *first } - 300.).abs() < 2.);
         assert_eq!(
-            janus_solver_field_view(handle, temperature.as_ptr(), &mut view),
+            // SAFETY: The solver is live, the name is static and view is writable.
+            unsafe { janus_solver_field_view(handle, temperature.as_ptr(), &mut view) },
             0
         );
         assert_eq!(first, view.data);
-        assert_eq!(janus_solver_step(handle, f64::INFINITY), -1);
-        janus_solver_destroy(handle);
+        // SAFETY: The solver is exclusively owned and no views are borrowed.
+        assert_eq!(unsafe { janus_solver_step(handle, f64::INFINITY) }, -1);
+        // SAFETY: Return the sole live handle once all field reads have ended.
+        unsafe { janus_solver_destroy(handle) };
     }
 
     #[test]
@@ -549,7 +604,8 @@ mod tests {
         let mut json: serde_json::Value = serde_json::from_slice(bytes).unwrap();
         json["velocity_grid"]["n_per_dim"] = serde_json::json!(4);
         let text = CString::new(json.to_string()).unwrap();
-        assert!(janus_solver_create(text.as_ptr()).is_null());
+        // SAFETY: The CString lives through the call.
+        assert!(unsafe { janus_solver_create(text.as_ptr()) }.is_null());
         assert!(!janus_last_error().is_null());
         // SAFETY: the last error remains valid until the next API call.
         assert!(unsafe { CStr::from_ptr(janus_last_error()) }
@@ -563,7 +619,8 @@ mod tests {
         let mut input = SolverCreateJson::default();
         input.case.max_distribution_mib = 8;
         let mut handle = build_solver(&input).unwrap();
-        assert_eq!(janus_solver_set_scheme(&mut handle, 2), -1);
+        // SAFETY: The mutable reference grants exclusive access.
+        assert_eq!(unsafe { janus_solver_set_scheme(&mut handle, 2) }, -1);
         assert_eq!(handle.solver.wave.scheme, TimeScheme::Euler);
     }
 

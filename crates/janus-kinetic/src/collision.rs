@@ -126,6 +126,10 @@ impl Shakhov {
     /// Rykov, V. A., "A model kinetic equation for a gas with rotational
     /// degrees of freedom", Fluid Dynamics 10, 959 (1976), uses the same
     /// `DOF_total`-parametrized bracket structure).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Preserve the public Collision::equilibrium argument order with an additional DOF parameter"
+    )]
     pub fn equilibrium_with_dof(
         &self,
         rho: f64,

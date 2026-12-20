@@ -99,6 +99,7 @@
 //!    round-off), which is what the `tests` module in this file (and
 //!    `tests/particle_conservation.rs`) assert over many steps.
 
+use crate::bc::DiffuseWall;
 use crate::kn::update_kn_with_dof;
 use crate::particles::{Particles, Rng};
 use crate::solver::DugksSolver;
@@ -607,11 +608,13 @@ impl UgkwpSolver {
                     sample_wall_reemission(
                         rng,
                         [1.0, 0.0],
-                        wall_velocity,
-                        temperature,
+                        DiffuseWall {
+                            wall_velocity,
+                            temperature,
+                            accommodation,
+                        },
                         r_gas,
                         self.wave.dof_total,
-                        accommodation,
                         v,
                         zeta,
                     );
@@ -632,11 +635,13 @@ impl UgkwpSolver {
                     sample_wall_reemission(
                         rng,
                         [-1.0, 0.0],
-                        wall_velocity,
-                        temperature,
+                        DiffuseWall {
+                            wall_velocity,
+                            temperature,
+                            accommodation,
+                        },
                         r_gas,
                         self.wave.dof_total,
-                        accommodation,
                         v,
                         zeta,
                     );
@@ -661,11 +666,13 @@ impl UgkwpSolver {
                     sample_wall_reemission(
                         rng,
                         [0.0, 1.0],
-                        wall_velocity,
-                        temperature,
+                        DiffuseWall {
+                            wall_velocity,
+                            temperature,
+                            accommodation,
+                        },
                         r_gas,
                         self.wave.dof_total,
-                        accommodation,
                         v,
                         zeta,
                     );
@@ -686,11 +693,13 @@ impl UgkwpSolver {
                     sample_wall_reemission(
                         rng,
                         [0.0, -1.0],
-                        wall_velocity,
-                        temperature,
+                        DiffuseWall {
+                            wall_velocity,
+                            temperature,
+                            accommodation,
+                        },
                         r_gas,
                         self.wave.dof_total,
-                        accommodation,
                         v,
                         zeta,
                     );
@@ -827,14 +836,17 @@ impl UgkwpSolver {
 fn sample_wall_reemission(
     rng: &mut Rng,
     inward: [f64; 2],
-    wall_velocity: [f64; 2],
-    temperature: f64,
+    wall: DiffuseWall,
     r_gas: f64,
     dof_total: f64,
-    accommodation: f64,
     v: &mut [f64; 2],
     zeta: &mut f64,
 ) {
+    let DiffuseWall {
+        wall_velocity,
+        temperature,
+        accommodation,
+    } = wall;
     let rel = [v[0] - wall_velocity[0], v[1] - wall_velocity[1]];
     let specular = [
         wall_velocity[0] + rel[0] - 2.0 * (rel[0] * inward[0] + rel[1] * inward[1]) * inward[0],
@@ -1080,11 +1092,13 @@ mod tests {
         sample_wall_reemission(
             &mut rng,
             [1.0, 0.0],
-            [0.0, 0.0],
-            300.0,
+            DiffuseWall {
+                wall_velocity: [0.0, 0.0],
+                temperature: 300.0,
+                accommodation: 0.0,
+            },
             287.0,
             3.0,
-            0.0,
             &mut v,
             &mut zeta,
         );
@@ -1497,11 +1511,13 @@ mod tests {
             sample_wall_reemission(
                 &mut rng,
                 inward,
-                wall_velocity,
-                temperature,
+                DiffuseWall {
+                    wall_velocity,
+                    temperature,
+                    accommodation: 1.0,
+                },
                 r_gas,
                 3.0,
-                1.0,
                 &mut v,
                 &mut zeta,
             );

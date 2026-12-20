@@ -106,12 +106,8 @@ mod tests {
         }
         let mu = vec![2e-5; grid.ncells()];
         update_kn_loc(&grid, &mut fields, &mu, 287.0);
-        for c in 0..grid.ncells() {
-            assert!(
-                fields.kn_loc[c].abs() < 1e-12,
-                "kn_loc[{c}] = {}",
-                fields.kn_loc[c]
-            );
+        for (c, &kn) in fields.kn_loc.iter().enumerate() {
+            assert!(kn.abs() < 1e-12, "kn_loc[{c}] = {}", kn);
         }
     }
 }

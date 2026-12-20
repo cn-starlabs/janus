@@ -1,365 +1,120 @@
-# Janus — Cross-Scale Fluid Dynamics Simulator
+# Janus engineering specification
 
-**Engineering Design Specification (v1)**
+This document defines the v1 design and acceptance criteria. For supported commands and settings, start with the [user guide](README.md). For crate entry points, builds and tests, see the [developer guide](docs/development.md).
 
-Janus is a pure-Rust, cross-scale (continuum → transition → free-molecular) fluid
-dynamics simulator built around the **Unified Gas-Kinetic Wave-Particle (UGKWP)**
-method. It targets the Knudsen range **Kn ≈ 0.001 – 100** in a single solver, with a
-first-class modern desktop UI and visualization. It exists because existing tools
-(Elmer, etc.) do not support seamless cross-scale simulation and have poor UX.
+**Current scope.** The workspace provides Rust libraries, a 2D batch CLI, an offline report and a live solver interface for Blender. The Rust library includes 3D solvers. The CLI uses one domain and Shakhov collisions. An integrated spectral collision option, complete parallel kinetic transport and a native desktop application remain design goals.
 
-This document is the authoritative build blueprint. Subagents implementing Janus
-must follow it. Where it is silent, prefer the simplest correct thing and leave a
-`// DESIGN:` note rather than inventing scope.
+**Target.** Validate continuous operation across approximately Kn = 0.001–100 with a complete Unified Gas-Kinetic Wave-Particle (UGKWP) model. Demonstrating a case at a given Kn does not establish accuracy over the range. Section 10 defines the evidence and capabilities required for v1.
 
----
+## 0. Engineering constraints
 
-## 0. Non-negotiable constraints
+- Use current stable Rust, edition 2021 or later. Keep the simulation core pure Rust. Do not bind to C libraries, BLAS, LAPACK or VTK C libraries. The outward C ABI in `janus-ffi` lets hosts call Rust. Core features must avoid both linked and external ffmpeg. Use PNG sequences for baseline video export.
+- Use `faer` for linear algebra and small local vector types for grid math. Keep `nalgebra` and `ndarray` out of the solver.
+- Use the in-house `dtact` runtime at `../dtact` for parallel scheduling. Do not add Rayon or Tokio to the solver.
+- Approved dependencies are `iced`, `faer`, `dtact`, `bincode` (bincode-next), `memmap2`, `bytemuck`, `wgpu`, `glam` and widely used, well-maintained pure-Rust utilities such as Serde, colormap helpers and logging facades. Ask the user before adding a dependency outside this list. Prefer small local utilities when practical.
+- Use JSON for cases and JVTK headers. Reserve bincode zero-copy serialization for auxiliary structured data. Map bulk blocks with `memmap2` and cast with `bytemuck`.
+- Use `wgpu` for the proposed native renderer and share Iced’s device.
+- Encapsulate unsafe code in a sound, documented abstraction. Each unsafe block requires a `// SAFETY:` comment explaining its invariants.
+- When the specification leaves a choice open, implement the simplest correct approach and record significant decisions with `// DESIGN:`.
 
-- **Language:** Rust (stable, latest). Edition 2021+.
-- **No C bindings / no FFI to C libraries.** No BLAS/LAPACK, no VTK C libs, no
-  ffmpeg linking. Pure-Rust crates only. (Calling out to an *external* ffmpeg
-  *process* is also disallowed for core features; PNG-sequence export is the
-  baseline video path.)
-- **Linear algebra:** `faer` only. Do not pull in `nalgebra`/`ndarray` for the
-  solver hot path (a thin local vector type is fine; see §5).
-- **Serialization:** `bincode` (bincode-next), using its zerocopy path for bulk
-  field blocks.
-- **Scheduling / parallelism:** the in-house `dtact` crate (M:N topology-aware
-  fiber runtime). Do **not** add `rayon`/`tokio` to the solver. `dtact` is at
-  `D:\dev\janus-dev\dtact` — see §7 for its API.
-- **Approved dependency whitelist:** `iced`, `faer`, `dtact`, `bincode`,
-  `memmap2`, `bytemuck`, `wgpu`, `glam`, plus widely-used well-maintained pure-Rust
-  crates as needed (e.g. `serde` for the JSON header only, a colormap helper, a
-  logging facade). **Before adding anything outside this list, stop and ask the
-  user.** Prefer hand-rolling small utilities over new deps.
-- **Rendering:** `wgpu` GPU pipeline (Iced already depends on wgpu; reuse its device).
-- **unsafe is allowed** where it buys performance or correctness, but must be
-  wrapped in a sound, documented abstraction with a `// SAFETY:` comment. Building
-  bespoke abstractions instead of leaning on `std` is acceptable when justified.
-- **mmap first:** large field/particle data should be memory-mapped (`memmap2`)
-  and cast zero-copy via `bytemuck`, not read into `Vec` then parsed.
+## 1. Discretization
 
----
+Use a cell-centered finite-volume method on structured Cartesian grids in 2D and 3D. Integrate kinetic fluxes across shared faces so adjacent cells use consistent exchanges. Keep the solver on this formulation. Finite differences and finite elements are outside the design.
 
-## 1. Discretization decision (settled)
+Start with uniform grids. Preserve room for a future `Mesh` abstraction covering nonuniform, adaptive or unstructured meshes. Adaptive refinement is outside the current implementation scope.
 
-**Finite Volume Method (FVM), cell-centered, structured Cartesian grid (2D first,
-3D later).** Rationale: UGKWP/DUGKS interface fluxes are constructed directly from
-the integral solution of the kinetic equation across cell faces — this *is* a
-finite-volume construction. FDM is non-conservative (fails at shocks); FEM is
-unnatural and expensive for hyperbolic kinetic transport. Do not use FDM or FEM.
+## 2. Physics model
 
-Grid: uniform Cartesian to start. Structure the mesh API so non-uniform / AMR /
-unstructured can be added later behind the same `Mesh` trait, but **do not build
-AMR now**.
+Full UGKWP is required for v1. The deterministic wave and stochastic particles coexist within cells. Local relaxation determines the collision-free fraction `exp(−Δt/τ)`. The current implementation also uses a density-gradient Knudsen number `λ |∇ρ| / ρ` and a minimum free fraction to gate sampling. Test the influence of those gates across regimes. See [case controls](docs/cases.md) for the exposed parameters.
 
----
+Preserve a selectable deterministic Discrete Unified Gas Kinetic Scheme (DUGKS) kernel. Any substitution of simplified wave fluxes for the full multiscale UGKWP flux must carry a `// PHYSICS-DEBT:` marker until replaced. Validate the coupled flux directly.
 
-## 2. Physics model (what to implement, in order)
+- **Wave model.** Use discrete velocities and finite-volume face fluxes. The reduced `(g, h)` formulation in 2D must preserve all three translational degrees of freedom for monatomic gas and recover γ = 5/3 by M2.
+- **Collision.** Shakhov relaxation must reproduce the intended Prandtl number, viscosity and heat flux. Keep the collision operator replaceable. The final model also requires an integrated fast-spectral Boltzmann operator.
+- **Particles.** Sample the free-transport residual, move particles, resolve collisions and boundaries, and return moments consistently. Enforce conservation of mass, momentum and energy across internal exchanges. Account separately for fluxes through open boundaries and wall interactions.
+- **Gas properties.** Begin with single-species monatomic gas and variable hard sphere or hard sphere viscosity. The advanced model includes virial pressure, user-defined gas properties and internal degrees of freedom. Multispecies transport and reactions are outside v1.
+- **Boundaries.** Support periodic pairs, symmetry, specular reflection, diffuse walls with Maxwell accommodation, velocity and pressure inlets, and outlets.
 
-The solver spans scales via UGKWP; there is **no domain-decomposition interface**
-between models — the wave/particle split is local per cell and driven by local Kn.
-That deliberately avoids the boundary-coupling / discontinuity problem.
-
-**Full UGKWP is mandatory (not optional).** The final solver MUST implement the
-complete Unified Gas-Kinetic Wave-Particle scheme: the *full* multiscale flux with a
-genuine wave (deterministic) + particle (stochastic) decomposition whose split is
-governed by the local accumulated collision probability `e^{-dt/tau}`, valid and
-accurate across the entire Kn = 0.001–100 range. A partial UGKWP (e.g. UGKWP only in
-some regime with a plain DUGKS simplification elsewhere) is NOT acceptable as the
-final state. **DUGKS may remain only as an *optional* kernel** — selectable, and used
-only where it is genuinely appropriate (e.g. a cheap near-continuum fast path) — never
-as a silent substitute for the full UGKWP flux. Any place currently using a DUGKS
-simplification in lieu of full UGKWP must carry a `// PHYSICS-DEBT:` marker until the
-full UGKWP path replaces it.
-
-1. **Collision operator: Shakhov (S-model) BGK.** Correct Prandtl number, correct
-   viscosity + heat flux for monatomic gas, cost of a local relaxation. Do **not**
-   implement the full Boltzmann collision integral now. Keep the collision term
-   behind a `Collision` trait so a fast-spectral full operator can be slotted in later.
-2. **Wave part = Discrete Velocity Method (DVM) + DUGKS flux.** Deterministic,
-   finite-volume. This alone must correctly recover Navier–Stokes in the continuum
-   limit (validate on Sod & Couette).
-3. **Particle part.** Stochastic particles sampled from the residual distribution
-   in rarefied cells; wave↔particle mass is exchanged each step. Local Kn (via a
-   gradient-length ratio, `Kn_loc = λ·|∇ρ|/ρ` or equivalent) governs the split so
-   transition is smooth and continuous — no fault line.
-4. Gas: monatomic, single species, ideal, VHS/hard-sphere viscosity law. Multi-
-   species / polyatomic / reactions are explicitly out of scope for v1.
-
-**Physics-completeness mandate (hard requirement for the final model).** Early
-milestones may simplify (M1 used a strictly-2D velocity space, γ=2). But the
-*final* physics model MUST be complete and correct:
-- Use the **reduced (g, h) two-distribution formulation** so a 2D-space simulation
-  keeps the correct monatomic 3 translational DOF and **γ = 5/3** (not the γ=2 of a
-  strictly-2D velocity space). This is required no later than M2.
-- The full Boltzmann collision operator (fast-spectral) must be available behind the
-  `Collision` trait by the end (M4), not only the Shakhov model.
-- No permanent shortcuts: every simplification carries a `// PHYSICS-DEBT:` marker
-  and must be retired before v1 is called complete.
-
-Boundary conditions to support: diffuse wall (Maxwell accommodation coeff), specular
-wall, mixed Maxwell, velocity/pressure inlet, outlet, symmetry, periodic.
-
-**Key correctness hazards (write tests around these):** wave↔particle sampling must
-conserve mass/momentum/energy exactly; the Shakhov relaxation time and the DUGKS
-half-step reconstruction are the two most error-prone pieces. Validate in 1D/2D
-where a bug is found in a day, not a week.
-
----
+Test the relaxation time, face reconstruction at the half step and wave–particle conservation independently. Check the continuum limit against shock-tube and Couette reference solutions. Include rarefied and transition cases before claiming cross-scale accuracy.
 
 ## 3. Workspace layout
 
-```
-janus/                     (cargo workspace)
-├─ Cargo.toml              # [workspace] members + shared deps table
-├─ ENGINEERING_SPEC.md     # this file
-├─ crates/
-│  ├─ janus-core/          # Mesh, fields (SoA), units, Kn field, geometry, config
-│  ├─ janus-kinetic/       # UGKWP: DVM wave + particles + Shakhov; time stepping
-│  ├─ janus-io/            # .jvtk format read/write (mmap + bytemuck + bincode)
-│  ├─ janus-sched/         # dtact adapter: mesh blocks -> fibers, load rebalancing
-│  ├─ janus-viz/           # wgpu render backend (fields, particles, Kn overlay)
-│  ├─ janus-ui/            # Iced desktop app; embeds janus-viz via wgpu primitive
-│  └─ janus-cli/           # headless batch runner (HPC, no UI) -> writes .jvtk
-```
+The [Cargo workspace](Cargo.toml) contains six crates. `janus-core` defines shared types. `janus-kinetic` advances the solution. `janus-io` owns snapshots. `janus-sched` manages blocks and fibers. `janus-cli` and `janus-ffi` expose the simulation to batch and live callers.
 
-**Hard rule: the solver (`janus-kinetic`) must not depend on `janus-ui`/`janus-viz`.**
-The UI consumes solver snapshots over a channel; the CLI runs the same solver
-headless. This decoupling is a primary design goal (Elmer's coupling of the two is
-a known failure).
+Keep `janus-kinetic` independent of rendering and UI frameworks. The proposed `janus-ui` and `janus-viz` crates should receive immutable `FrameSnapshot` values containing shared field slices, particle points and metadata. Use a bounded channel and drop superseded preview frames when the renderer falls behind. Preserve the requested on-disk output schedule.
 
-Snapshot flow: solver produces immutable `FrameSnapshot` (Arc'd field slices +
-particle point cloud + metadata) every N steps → bounded channel → UI/viz. Solver
-never blocks on the UI; drop frames if the consumer is behind.
+## 4. JVTK file format
 
----
+The [version 1 layout](docs/results.md) and [header types](crates/janus-io/src/header.rs) define the on-disk contract. Keep the eight-byte versioned magic, little-endian header length, padded JSON and 64-byte-aligned raw data blocks. Field offsets are absolute byte positions. Array lengths count scalars. Readers must respect the particle descriptor’s layout and stride.
 
-## 4. `.jvtk` file format (define and own it)
+Use `JvtkWriter` to stream one numbered file per snapshot and `JvtkReader` to expose mapped views. Preserve the separate legacy VTK export for ParaView. Test format changes against both Rust and Python readers, including frames with and without particles.
 
-A minimal binary VTK-subset for structured grids + particle clouds. Goals: mmap-
-friendly, zero-copy, ParaView escape hatch.
+## 5. Data structures
 
-Layout of a `.jvtk` file:
+Use structure-of-arrays storage in hot paths. Keep layout definitions in Rust so changes are visible to the compiler and tests.
 
-```
-[8 bytes]  magic  = b"JVTK\x01\x00\x00\x00"   (format version 1)
-[u64 LE]   header_len
-[header_len bytes] JSON header (UTF-8), serde:
-    {
-      "dims": [nx, ny, nz],          // nz=1 for 2D
-      "spacing": [dx, dy, dz],
-      "origin": [x0, y0, z0],
-      "time": 1.234,  "step": 42,
-      "kn_range": [min, max],
-      "cell_fields": [ {"name":"rho","comps":1,"dtype":"f64","offset":B,"len":L}, ... ],
-      "point_fields": [ ... ],
-      "particles": {"count":N,"offset":B,"stride":..., "layout":["pos3","vel3","weight"]} | null
-    }
-[padding to 64-byte alignment]
-[raw binary blocks]  // each field a contiguous f64/f32 array at its offset; mmap+bytemuck cast
-```
+- [Grid2D](crates/janus-core/src/grid.rs) and [Grid3D](crates/janus-core/src/grid3d.rs) hold cell counts, spacing and origin. The x index varies fastest.
+- [Macroscopic fields](crates/janus-core/src/fields.rs) separate density, momentum components, energy and diagnostics. Keep optional higher moments in independent arrays.
+- [Distribution](crates/janus-core/src/distribution.rs) stores velocity ordinates, weights and contiguous distribution values. Keep the velocity loop contiguous with index `cell * nv + k`.
+- [Particles](crates/janus-kinetic/src/particles.rs) separate position, velocity, weight and cell membership. Keep the solver’s internal state independent of the output record layout.
 
-Rules: all binary blocks 64-byte aligned (cache line + SIMD). Field arrays are plain
-`[f64]`/`[f32]` in C order, cast with `bytemuck::cast_slice` from an mmap. The JSON
-header is small and human-inspectable. Provide:
+Use small plain-data vector types with stable representation and valid `bytemuck::Pod` implementations where byte casting is needed. Use `faer` for dense boundary solves and future implicit stepping.
 
-- `JvtkWriter` (streaming: write header, then append blocks; supports time series as
-  separate numbered files `case.0000.jvtk`, `case.0001.jvtk`, …).
-- `JvtkReader` (mmap the file, expose `&[f64]` views without copying).
-- `export_legacy_vtk()` — optional ASCII legacy-VTK writer so users can open output
-  in ParaView as a fallback. Keep it out of the hot path.
+## 6. Solver architecture
 
-Use `bincode` zerocopy only for auxiliary structured metadata if needed; the bulk
-field arrays are raw aligned blocks, not bincode-encoded, so mmap casting is trivial.
+Keep collision, boundary and time integration behavior behind `Collision`, `BoundaryCondition` and `TimeStepper` interfaces. See the [kinetic module index](crates/janus-kinetic/src/lib.rs) for implementations and method references.
 
----
+A DUGKS update reconstructs distributions at faces at the half step along kinetic characteristics, integrates face fluxes over velocity space, updates cell averages and moments, and applies Shakhov relaxation. Document the reconstruction derivation alongside the kernel.
 
-## 5. Data structures (performance-critical — read §8 first)
+The [coupled solver](crates/janus-kinetic/src/coupled.rs) must account for both wave and particle contributions throughout splitting, transport and recombination. Compare combined totals before and after each exchange in tests. Use the fastest discrete velocity for the explicit CFL limit. Keep the interface extensible to implicit stepping.
 
-**Structure-of-Arrays everywhere in the hot path.** No `Vec<Cell>` of fat structs.
+## 7. Scheduling with dtact
 
-```rust
-// janus-core
-pub struct Grid2D { pub nx: usize, pub ny: usize, pub dx: f64, pub dy: f64, pub origin: [f64;2] }
+The [scheduler](crates/janus-sched/src/runner.rs) and [3D runner](crates/janus-sched/src/runner3d.rs) partition the domain into blocks. Initialize the runtime before spawning fibers and populate initial halos before the first stencil. Current scalar halo exchange leaves full inter-block kinetic fluxes and particle migration as integration work.
 
-pub struct MacroFields {           // one entry per cell, SoA
-    pub rho:    Vec<f64>,
-    pub mom:    [Vec<f64>; 2],      // or 3
-    pub energy: Vec<f64>,
-    pub stress: Vec<[f64; 3]>,      // optional higher moments for transition regime
-    pub heat:   [Vec<f64>; 2],
-    pub kn_loc: Vec<f64>,           // local Knudsen, drives wave/particle split
-}
+Schedule one compute fiber per block per step using `dtact::spawn_with()`. Prefer `SameCCX` affinity and normal priority for regular wave work. Use `SameNUMA` affinity and high priority for irregular particle-heavy blocks. Join before swapping halo buffers. Reweight blocks from measured cost, using particle count as a proxy where appropriate.
 
-pub struct Distribution {          // DVM: f[cell][velocity_node], SoA by velocity node
-    pub nv: usize,                  // number of discrete velocities
-    pub vgrid: Vec<[f64;2]>,        // velocity ordinates + weights
-    pub vw: Vec<f64>,
-    pub f: Vec<f64>,                // len = ncell * nv, cell-major; index(cell,k)=cell*nv+k
-}
+Double-buffer ghost data and isolate writes to prevent false sharing. Benchmark static assignment against dtact work deflection on a domain split between continuum and rarefied flow. Report load balance and elapsed time as the particle-heavy region moves.
 
-pub struct Particles {             // SoA; only populated in rarefied cells
-    pub pos: Vec<[f64;2]>, pub vel: Vec<[f64;2]>, pub weight: Vec<f64>, pub cell: Vec<u32>,
-}
-```
+## 8. Performance requirements
 
-Local math: a tiny `Vec2`/`Vec3` POD type with `#[repr(C)]` + `bytemuck::Pod`;
-do not pull nalgebra. Use `faer` only for the (small, dense) implicit/boundary
-solves and any future implicit time integration.
+- Use flat arrays and contiguous inner loops. Align shared arrays and per-fiber accumulators to 64 bytes. Pad hot counters and atomics where adjacent writes would share a cache line.
+- Keep allocations out of time stepping. Reuse scratch space, distribution stages and halo buffers.
+- Use mapped views for bulk reads and aligned blocks for streaming output. Avoid intermediate copies of entire fields.
+- Benchmark safe kernels before considering unchecked indexing. Document why each bound holds and keep the safe implementation as a correctness reference.
+- Maintain repeatable microbenchmarks for face fluxes and particle motion. Measure full runs as well as kernel throughput. Record problem size, numerical settings, build, machine and memory use with timings.
 
----
+## 9. Visualization and desktop goals
 
-## 6. Solver architecture (`janus-kinetic`)
+Today’s visualization paths are the [offline report](docs/results.md) and [Blender](docs/blender.md). The native desktop design calls for an Iced application with a shared-device wgpu viewport, a left scene tree, a right inspector, a bottom timeline and a dark theme.
 
-Traits for extensibility:
+- Provide guided geometry and boundary setup, including wall accommodation and inlet and outlet values.
+- Show simulation progress, pause, resume, saved-frame scrubbing and live previews at configurable intervals.
+- Support scalar colormaps including viridis, turbo and custom maps, isolines, streamlines, vector glyphs and particle points.
+- Offer a translucent four-band Kn overlay for continuum, slip, transition and free-molecular flow. Distinguish the free-transport probability from the sampled particle population.
+- Probe density, velocity, temperature, Kn and the wave–particle split at a cell. Export PNG sequences, JVTK and legacy VTK.
 
-```rust
-pub trait Collision { fn relax(&self, /* cell macro state, dt, tau */) -> /* post-collision */; }
-pub struct Shakhov { pub pr: f64, /* ... */ }   // implement this now
+## 10. Milestones and acceptance criteria
 
-pub trait BoundaryCondition { fn apply(&self, /* face, ghost state */); }
+These are design targets. A crate or type with the corresponding name supplies only part of the evidence required for acceptance.
 
-pub trait TimeStepper { fn step(&mut self, dt: f64); }
-```
+| Milestone | Required outcome |
+| --- | --- |
+| M1 · Foundation | 2D DUGKS with Shakhov relaxation, CLI, mapped JVTK time series, legacy export, conservation and boundary tests, Sod and Couette comparisons |
+| M2 · Coupled transport | Reduced 2D wave and particle model, conserved exchange, transition validation near Kn = 1 using a cavity or flat plate, dtact load-balance benchmark |
+| M3 · Desktop visualization | Native renderer, streaming UI, regime overlay, probe, guided setup and export |
+| M4 · Full transport and scaling | 3D extension, complete multiscale UGKWP flux, selectable DUGKS, verified halos, strong and weak scaling across cores and NUMA nodes, optional implicit stepping |
+| M5 · Advanced physics | Integrated fast-spectral collision operator, virial and custom gas models, transport properties and internal degrees of freedom |
 
-DUGKS wave step (per cell, finite volume):
-1. Reconstruct distribution at cell faces at the half time step using the kinetic
-   characteristic solution (this is the crux — document the derivation in code).
-2. Compute interface fluxes by integrating face distribution over velocity space.
-3. Update cell-averaged distribution; take moments → updated macro fields.
-4. Apply Shakhov relaxation toward local equilibrium.
+Completing v1 requires all five milestones, demonstrated accuracy across the target Kn range and retirement of temporary physics shortcuts.
 
-UGKWP wave/particle split (per cell): from `kn_loc`, decide the fraction carried by
-deterministic wave vs stochastic particles; sample particles from the free-transport
-residual; transport + collide particles; re-aggregate to moments; **assert conservation**.
+## 10b. Engineering quality
 
-Time step chosen by CFL over max discrete velocity. Explicit first; keep a hook for
-implicit later (faer solve).
-
----
-
-## 7. Scheduling (`janus-sched`) — dtact integration
-
-`dtact` is an M:N topology-aware fiber runtime. Confirmed public API (from
-`dtact/src/api.rs`):
-
-- `dtact::spawn(fut) -> handle` and `dtact::spawn_with()` builder:
-  `.kind(WorkloadKind::{Compute,IO,Memory,System})`, `.priority(Priority::{Low,Normal,High,Critical})`,
-  `.affinity(Affinity::{SameCore,SameCCX,SameNUMA,Any})`, `.name(..)`, `.switcher::<S>()`,
-  `.spawn(fut) -> dtact_handle_t`.
-- `dtact::yield_now().await`, `dtact::fiber::*`, `config::set_deflection_threshold(core, thr)`.
-- Runtime must be initialized before spawning (`GLOBAL_RUNTIME`). Check the crate's
-  README/lib.rs for the init entry point and wire it in `janus-sched` setup.
-
-Design: partition the mesh into **blocks**; each block advanced by one fiber per step.
-- **Wave-dominated blocks** (continuum): cheap, regular →
-  `.kind(Compute).affinity(SameCCX)` `.priority(Normal)`, deflectable so idle cores steal.
-- **Particle-dominated blocks** (rarefied): expensive, irregular →
-  `.kind(Compute).affinity(SameNUMA).priority(High)` to keep data NUMA-local.
-- After each step, reweight blocks by measured cost (particle count is a good proxy)
-  and let dtact's work-deflection rebalance. This dynamic, spatially-drifting load is
-  exactly what static MPI partitioning fails at and where dtact should shine.
-
-Deliverable microbench: a case that is half continuum / half rarefied; compare wall
-time of static block assignment vs dtact deflection. This is a useful applied data
-point.
-
-Beware **false sharing** at block boundaries: pad per-block accumulators to 64 bytes
-(`#[repr(align(64))]`), never let two fibers write adjacent cache lines of the same
-array. Halo/ghost exchange between blocks must be double-buffered.
-
----
-
-## 8. Performance rules (mandatory)
-
-- SoA layouts; cell-major distribution indexing `cell*nv+k` for velocity-space locality.
-- 64-byte alignment on shared arrays and per-fiber accumulators; pad to avoid false
-  sharing (`#[repr(align(64))]` wrapper for hot atomics/counters).
-- mmap (`memmap2`) + `bytemuck::cast_slice` for all bulk field/particle I/O; no
-  parse-into-Vec.
-- Prefer flat `Vec<f64>` + index math over nested `Vec<Vec<..>>`.
-- Keep allocations out of the time-step loop; reuse scratch buffers (double buffer
-  the distribution / halos).
-- `unsafe` allowed for bounds-check elision in the innermost kernels *after* a safe
-  version works and is benchmarked — always behind a documented `// SAFETY:` wrapper.
-- Add `criterion`-style benches for the flux kernel and the particle push.
-
----
-
-## 9. UI / UX (`janus-ui` + `janus-viz`) — the product differentiator
-
-Priorities the user cares about most: **modern UX, ease of operation, cross-scale
-visualization, performance.** Do the solver's data plumbing first, but design the UI
-to these targets:
-
-- **Layout:** left scene tree, center wgpu viewport, right property/inspector panel,
-  bottom time-line scrubber. Dark engineering theme.
-- **wgpu viewport** embedded in Iced via a custom wgpu primitive sharing Iced's device.
-- **Cross-scale "regime overlay" (killer feature):** toggleable semi-transparent
-  overlay coloring cells by local Kn regime (continuum / slip / transition / free-
-  molecular, 4 bands) and a wave-vs-particle-fraction heatmap. Lets users *see* where
-  cross-scale physics happens — nothing else does this.
-- **Real-time streaming:** solver pushes a frame every N steps; progress bar,
-  pause/resume/continue, scrub back through the time series.
-- **Field rendering:** scalar colormaps (viridis/turbo/custom), isolines, streamlines,
-  vector glyphs, particle point cloud.
-- **Interactive probe:** hover a cell → read ρ, u, T, Kn, wave/particle ratio.
-- **Case setup UX:** geometry + boundary conditions via forms/wizard (pick wall type,
-  accommodation coeff, inlet/outlet), NOT a hand-written config syntax like Elmer's `.sif`.
-- **Export:** PNG sequence (baseline), `.jvtk`, legacy-VTK for ParaView.
-
----
-
-## 10. Milestones
-
-- **M1 (foundation + 2D wave):** workspace scaffold; `janus-core` (Grid2D, MacroFields,
-  Distribution, config); `janus-io` (.jvtk writer/reader + mmap + legacy-VTK export);
-  `janus-kinetic` 2D **pure-wave** DUGKS + Shakhov; `janus-cli` headless runner.
-  **Validation: Sod shock tube (recovers Euler/NS), Couette flow (recovers viscous
-  NS profile).** Output `.jvtk` time series. Unit tests for conservation + BCs.
-- **M2 (particles → full UGKWP 2D):** particle layer, wave/particle split by local Kn,
-  conservation tests, transition-regime validation (e.g. lid-driven cavity / flat plate
-  at Kn≈1). dtact integration + load-balance microbench.
-- **M3 (visualization + UI):** janus-viz wgpu backend, janus-ui Iced app, regime
-  overlay, real-time streaming, probe, case-setup wizard, export.
-- **M4:** 3D extension; **full UGKWP flux path** (retire any DUGKS-simplification
-  PHYSICS-DEBT; DUGKS kept only as an optional selectable kernel); optional implicit
-  stepping (faer); parallelization hardened and scaled (dtact across all cores/NUMA,
-  measured strong/weak scaling, no false sharing, halo double-buffering verified).
-- **M5 (advanced physics — required for v1-complete):** fast-spectral full Boltzmann
-  collision behind the `Collision` trait; **advanced / real-gas properties**: virial
-  expansion equation of state and user-definable custom gas property models (transport
-  coefficients, EOS) via a `GasModel` trait; polyatomic/internal-DOF where applicable.
-  The cross-scale physics model must remain **accurate and un-simplified** throughout.
-
-**v1 is NOT complete at M4.** v1-complete requires M1–M5: full UGKWP across the whole
-Kn range, accurate (non-simplified) cross-scale physics, robust parallelization, and
-the advanced gas-property system. No permanent physics shortcuts survive into v1.
-
----
-
-## 10b. Engineering-quality principle (overrides any "keep it simple" instruction)
-
-"Simple" here means *clean, well-structured, minimal-surface* — NOT
-*algorithmically weak or incomplete*. Do **not** choose a simpler-but-inaccurate or
-simpler-but-inefficient algorithm to save effort. Because system quality is bounded
-by its weakest component (barrel principle), every module must meet the highest
-correct-and-efficient standard for its job: proper units system, streaming I/O,
-efficient quadrature, full-fidelity physics kernels. If a correct approach is more
-work than a crude one, do the correct one (or leave a clearly-marked debt item with a
-concrete plan — never silently ship the crude version as final). Prefer the type
-system over dynamic dispatch in hot/structural paths. When in doubt, optimize for
-correctness and completeness first, then performance, then brevity.
+Prioritize correctness and completeness, then performance, then brevity. Keep interfaces small, represent units explicitly and prefer static types in hot paths. Record any temporary approximation with its impact, replacement plan and validation criteria. Never present an approximation as a completed requirement.
 
 ## 11. Coding standards
 
-- `cargo fmt` + `cargo clippy` clean (deny warnings in CI later).
-- Every `unsafe` block has a `// SAFETY:` justification.
-- Public items documented; module headers state the physics/algorithm they implement
-  with a reference (e.g. "DUGKS: Guo, Xu & Wang 2013"; "UGKWP: Liu, Zhu & Xu 2020";
-  "Shakhov 1968").
-- Tests colocated; validation cases as integration tests producing `.jvtk` compared
-  against analytic/reference profiles with a tolerance.
-- Keep crate boundaries clean; no `janus-kinetic → janus-ui` dependency, ever.
+- Format with rustfmt and check with Clippy. Document public items and explain the algorithm and references in each physics module.
+- Justify every unsafe block with `// SAFETY:` and maintain the solver’s independence from the UI.
+- Co-locate unit tests with the implementation. Use integration tests for reference cases, exported snapshots and numerical comparisons with explicit tolerances.
+- Follow the [development checks](docs/development.md) when changing a shared case, output format or host interface.

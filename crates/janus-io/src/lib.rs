@@ -31,5 +31,5 @@ pub const BLOCK_ALIGN: usize = 64;
 /// Round `n` up to the next multiple of `BLOCK_ALIGN`.
 #[inline]
 pub fn align_up(n: usize) -> usize {
-    (n + BLOCK_ALIGN - 1) / BLOCK_ALIGN * BLOCK_ALIGN
+    n.div_ceil(BLOCK_ALIGN) * BLOCK_ALIGN
 }

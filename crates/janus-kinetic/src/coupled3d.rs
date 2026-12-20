@@ -80,12 +80,12 @@ impl UgkwpSolver3D {
         let r_gas = self.wave.gas_r;
         let rho = self.wave.fields.rho.clone();
         let mut mu = vec![0.0; grid.ncells()];
-        for c in 0..grid.ncells() {
+        for (c, viscosity) in mu.iter_mut().enumerate() {
             let t = self
                 .wave
                 .fields
                 .temperature(c, r_gas, crate::maxwellian3d::DOF);
-            mu[c] = janus_core::units::vhs_viscosity(
+            *viscosity = janus_core::units::vhs_viscosity(
                 t,
                 self.wave.mu_ref,
                 self.wave.t_ref,

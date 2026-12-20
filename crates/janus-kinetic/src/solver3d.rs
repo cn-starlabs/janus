@@ -355,19 +355,29 @@ impl DugksSolver3D {
         let f_interior = &self.dist.f[cin * nv..cin * nv + nv];
         let vgrid = &self.dist.vgrid;
         let vw = &self.dist.vw;
-        bc_kernel.apply(
-            f_interior,
-            vgrid,
-            vw,
-            normal,
-            self.gas_r,
-            &mut self.ghost_buf,
-        );
-
         let dt_half = 0.5 * dt;
-        for k in 0..nv {
-            let v = vgrid[k];
+        let diffuse = matches!(bc_kernel, BoundaryConditionKernel3D::DiffuseWall { .. });
+        // Match the 2D ordering. Balance the wall against the half-step
+        // incident distribution and preserve the emitted Maxwellian.
+        let trace = if diffuse {
+            for (k, &v) in vgrid.iter().enumerate() {
+                let feq = self
+                    .collision
+                    .equilibrium(rho_in, u_in, t_in, self.gas_r, q_in, v);
+                self.face_flux[k] = (tau_in * f_interior[k] + dt_half * feq) / (tau_in + dt_half);
+            }
+            self.face_flux.as_slice()
+        } else {
+            f_interior
+        };
+        bc_kernel.apply(trace, vgrid, vw, normal, self.gas_r, &mut self.ghost_buf);
+
+        for (k, &v) in vgrid.iter().enumerate() {
             let vn = v[0] * normal[0] + v[1] * normal[1] + v[2] * normal[2];
+            if diffuse {
+                self.face_flux[k] = self.ghost_buf[k] * vn;
+                continue;
+            }
             let f_up = if vn >= 0.0 {
                 f_interior[k]
             } else {
@@ -938,8 +948,8 @@ pub(crate) fn solve5(a: [[f64; 5]; 5], b: [f64; 5]) -> Option<[f64; 5]> {
         // Partial pivot: find the largest-magnitude entry in this column.
         let mut piv = col;
         let mut best = m[col][col].abs();
-        for row in (col + 1)..5 {
-            let v = m[row][col].abs();
+        for (row, entries) in m.iter().enumerate().skip(col + 1) {
+            let v = entries[col].abs();
             if v > best {
                 best = v;
                 piv = row;
@@ -999,6 +1009,49 @@ mod tests {
             }
         }
         solver.update_moments();
+    }
+
+    #[test]
+    fn diffuse_wall_preserves_emitted_momentum_in_stiff_limit_3d() {
+        let mut config = periodic_case(2, 2, 2);
+        config.bcs.up = BoundaryKind3D::DiffuseWall {
+            temperature: 300.0,
+            wall_velocity: [0.0, 50.0, 0.0],
+            accommodation: 1.0,
+        };
+        config.bcs.down = BoundaryKind3D::SpecularWall;
+        let (nodes, weights) = crate::velocity_grid3d::VelocityGrid3D::gauss_hermite(
+            config.gas.r_gas,
+            300.0,
+            [0.0; 3],
+            8,
+        );
+        let dist = Distribution3D::zeros(config.grid.ncells(), nodes, weights);
+        let mut solver = DugksSolver3D::new(&config, dist);
+        init_uniform(&mut solver, 1.0, [0.0; 3], 300.0);
+        let cell = solver.grid.idx(0, 0, 1);
+        let dt = solver.cfl_dt(0.3);
+        solver.tau_scratch[cell] = dt / 100.0;
+        solver.compute_boundary_face_flux(cell, [0.0, 0.0, 1.0], Face::Up, &config.bcs, dt);
+
+        let mut net_mass = 0.0;
+        let mut incoming_mass = 0.0;
+        let mut incoming_momentum = 0.0;
+        for (k, &[_, vy, vz]) in solver.dist.vgrid.iter().enumerate() {
+            let flux = solver.dist.vw[k] * solver.face_flux[k];
+            net_mass += flux;
+            if vz < 0.0 {
+                incoming_mass -= flux;
+                incoming_momentum -= vy * flux;
+            }
+        }
+        assert!(incoming_mass > 0.0);
+        assert!(net_mass.abs() < 1e-12 * incoming_mass);
+        let emitted_uy = incoming_momentum / incoming_mass;
+        assert!(
+            (emitted_uy - 50.0).abs() < 1e-6,
+            "emitted uy = {emitted_uy}"
+        );
     }
 
     #[test]

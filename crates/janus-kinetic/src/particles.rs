@@ -273,9 +273,9 @@ impl Particles {
             [0.0, 0.0]
         };
         // Shift so sampled mean velocity exactly equals u.
-        for i in start..end {
-            self.vel[i][0] += u[0] - mean_u[0];
-            self.vel[i][1] += u[1] - mean_u[1];
+        for velocity in &mut self.vel[start..end] {
+            velocity[0] += u[0] - mean_u[0];
+            velocity[1] += u[1] - mean_u[1];
         }
         // Now rescale peculiar velocity/zeta so sampled internal energy
         // exactly matches rho*dof_total/2*R*T (dof_total=3 for monatomic:
@@ -326,8 +326,8 @@ impl Particles {
         out_indices: &mut Vec<usize>,
     ) {
         out_indices.clear();
-        for i in 0..self.len() {
-            let tau = tau_of_cell(self.cell[i]).max(1e-300);
+        for (i, &cell) in self.cell.iter().enumerate() {
+            let tau = tau_of_cell(cell).max(1e-300);
             let p_collide = 1.0 - (-dt / tau).exp();
             if rng.uniform() < p_collide {
                 out_indices.push(i);

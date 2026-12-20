@@ -28,6 +28,15 @@ unsafe impl Pod for Vec2 {}
 // SAFETY: the all-zero bit pattern is a valid Vec2 (0.0, 0.0).
 unsafe impl Zeroable for Vec2 {}
 
+impl std::ops::Add for Vec2 {
+    type Output = Self;
+
+    #[inline]
+    fn add(self, other: Vec2) -> Vec2 {
+        Vec2::new(self.x + other.x, self.y + other.y)
+    }
+}
+
 impl Vec2 {
     pub const ZERO: Vec2 = Vec2 { x: 0.0, y: 0.0 };
 
@@ -44,11 +53,6 @@ impl Vec2 {
     #[inline]
     pub fn norm(self) -> f64 {
         self.dot(self).sqrt()
-    }
-
-    #[inline]
-    pub fn add(self, other: Vec2) -> Vec2 {
-        Vec2::new(self.x + other.x, self.y + other.y)
     }
 
     #[inline]
@@ -73,6 +77,6 @@ mod tests {
         let b = Vec2::new(3.0, 4.0);
         assert_eq!(a.dot(b), 11.0);
         assert!((a.norm() - 5f64.sqrt()).abs() < 1e-12);
-        assert_eq!(a.add(b), Vec2::new(4.0, 6.0));
+        assert_eq!(a + b, Vec2::new(4.0, 6.0));
     }
 }

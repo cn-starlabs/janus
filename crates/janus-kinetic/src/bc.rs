@@ -43,6 +43,10 @@ pub trait BoundaryCondition {
     /// identical mirror/copy operation used for `g` (specular/outlet/
     /// symmetry — those are velocity-remapping operations, not new
     /// equilibria, so copying the same remap to `h` is exact).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the public boundary trait compatible with existing implementations and paired g/h slices"
+    )]
     fn apply_gh(
         &self,
         g_interior: &[f64],

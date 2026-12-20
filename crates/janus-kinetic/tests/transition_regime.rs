@@ -104,13 +104,13 @@ fn couette_transition_regime_no_blowup_and_shows_slip() {
 
     // Compute the row-averaged velocity profile.
     let mut ux = vec![0.0; ny];
-    for j in 0..ny {
+    for (j, velocity) in ux.iter_mut().enumerate() {
         let mut sum = 0.0;
         for i in 0..nx {
             let c = solver.wave.grid.idx(i, j);
             sum += solver.wave.fields.velocity(c)[0];
         }
-        ux[j] = sum / nx as f64;
+        *velocity = sum / nx as f64;
     }
 
     // 1. No blowup: all velocities bounded within a modest multiple of the

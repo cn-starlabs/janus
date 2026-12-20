@@ -83,7 +83,7 @@ fn couette_linear_velocity_profile() {
     let n_steps = ((diffusion_time * 6.0) / dt).ceil() as u64;
     // Cap step count for test runtime; if the estimated requirement is huge
     // (rarefied gas -> large nu), clamp and rely on the loose tolerance.
-    let n_steps = n_steps.min(400_000).max(2000);
+    let n_steps = n_steps.clamp(2000, 400_000);
 
     for _ in 0..n_steps {
         solver.step(dt, &config.bcs);

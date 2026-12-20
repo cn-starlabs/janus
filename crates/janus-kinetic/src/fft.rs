@@ -26,6 +26,36 @@ pub struct Complex {
     pub im: f64,
 }
 
+impl std::ops::Add for Complex {
+    type Output = Self;
+
+    #[inline]
+    fn add(self, o: Complex) -> Complex {
+        Complex::new(self.re + o.re, self.im + o.im)
+    }
+}
+
+impl std::ops::Sub for Complex {
+    type Output = Self;
+
+    #[inline]
+    fn sub(self, o: Complex) -> Complex {
+        Complex::new(self.re - o.re, self.im - o.im)
+    }
+}
+
+impl std::ops::Mul for Complex {
+    type Output = Self;
+
+    #[inline]
+    fn mul(self, o: Complex) -> Complex {
+        Complex::new(
+            self.re * o.re - self.im * o.im,
+            self.re * o.im + self.im * o.re,
+        )
+    }
+}
+
 impl Complex {
     #[inline]
     pub const fn new(re: f64, im: f64) -> Self {
@@ -34,21 +64,6 @@ impl Complex {
     #[inline]
     pub const fn zero() -> Self {
         Self { re: 0.0, im: 0.0 }
-    }
-    #[inline]
-    pub fn add(self, o: Complex) -> Complex {
-        Complex::new(self.re + o.re, self.im + o.im)
-    }
-    #[inline]
-    pub fn sub(self, o: Complex) -> Complex {
-        Complex::new(self.re - o.re, self.im - o.im)
-    }
-    #[inline]
-    pub fn mul(self, o: Complex) -> Complex {
-        Complex::new(
-            self.re * o.re - self.im * o.im,
-            self.re * o.im + self.im * o.re,
-        )
     }
     #[inline]
     pub fn scale(self, s: f64) -> Complex {
@@ -131,9 +146,9 @@ pub fn fft_1d(data: &mut [Complex], inverse: bool) {
             for k in 0..half {
                 let w = twiddles[k];
                 let a = data[start + k];
-                let b = data[start + k + half].mul(w);
-                data[start + k] = a.add(b);
-                data[start + k + half] = a.sub(b);
+                let b = data[start + k + half] * w;
+                data[start + k] = a + b;
+                data[start + k + half] = a - b;
             }
             start += len;
         }
@@ -263,7 +278,7 @@ mod tests {
             for (j, dj) in data.iter().enumerate() {
                 let theta = -2.0 * std::f64::consts::PI * (k * j) as f64 / n as f64;
                 let w = Complex::new(theta.cos(), theta.sin());
-                sum = sum.add(dj.mul(w));
+                sum = sum + *dj * w;
             }
             *dk = sum;
         }

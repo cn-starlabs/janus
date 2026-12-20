@@ -446,12 +446,8 @@ impl DugksSolver {
         }
     }
 
-    /// Boundary-face variant: `cin` is the interior cell, `normal` points out
-    /// of the domain. Ghost values are built into `self.ghost_buf_g`/`_h` via
-    /// the BC object, then the face flux (upwind between interior and ghost)
-    /// is computed using ONLY the interior cell's macro state for the
-    /// equilibrium (DESIGN: same approximation as M1 — see prior version's
-    /// note; simplest-correct, exact in the Pr=1/no-heat-flux BGK limit).
+    /// Reconstruct flux at a physical boundary with an outward normal.
+    /// Diffuse reflection acts on the half-step trace incident on the wall.
     fn compute_boundary_face_flux(
         &mut self,
         cin: usize,
@@ -474,9 +470,37 @@ impl DugksSolver {
         let h_interior = &self.dist.h[cin * nv..cin * nv + nv];
         let vgrid = &self.dist.vgrid;
         let vw = &self.dist.vw;
+        let dt_half = 0.5 * dt;
+        let diffuse = matches!(bc_kernel, bc::BoundaryConditionKernel::DiffuseWall { .. });
+
+        // A Maxwell wall prescribes the returning distribution at the face.
+        // Relax the incident trace first so the wall balances its actual mass
+        // flux. Relaxing the emitted gas again toward the interior equilibrium
+        // would suppress the imposed wall speed and temperature as tau/dt -> 0.
+        // Reuse the flux buffers until the final multiplication by v.n.
+        if diffuse {
+            for (k, &v) in vgrid.iter().enumerate() {
+                let (geq, heq) = self.collision.equilibrium_with_dof(
+                    rho_in,
+                    u_in,
+                    t_in,
+                    self.gas_r,
+                    q_in,
+                    v,
+                    self.dof_total,
+                );
+                self.face_flux_g[k] = (tau_in * g_interior[k] + dt_half * geq) / (tau_in + dt_half);
+                self.face_flux_h[k] = (tau_in * h_interior[k] + dt_half * heq) / (tau_in + dt_half);
+            }
+        }
+        let (trace_g, trace_h) = if diffuse {
+            (self.face_flux_g.as_slice(), self.face_flux_h.as_slice())
+        } else {
+            (g_interior, h_interior)
+        };
         bc_kernel.apply_gh_with_k(
-            g_interior,
-            h_interior,
+            trace_g,
+            trace_h,
             vgrid,
             vw,
             normal,
@@ -486,34 +510,30 @@ impl DugksSolver {
             self.dof_total - crate::maxwellian::D_DISCRETE,
         );
 
-        let dt_half = 0.5 * dt;
-        for k in 0..nv {
-            let v = vgrid[k];
+        for (k, &v) in vgrid.iter().enumerate() {
             let vn = v[0] * normal[0] + v[1] * normal[1];
-            let (g_up, h_up): (f64, f64);
-            if vn >= 0.0 {
-                g_up = g_interior[k];
-                h_up = h_interior[k];
-            } else {
-                g_up = self.ghost_buf_g[k];
-                h_up = self.ghost_buf_h[k];
+            if diffuse {
+                // DiffuseWall::fill also copies the outgoing half of the trace.
+                self.face_flux_g[k] = self.ghost_buf_g[k] * vn;
+                self.face_flux_h[k] = self.ghost_buf_h[k] * vn;
+                continue;
             }
-            // DESIGN: use interior cell's own macro state for the
-            // equilibrium evaluation at incoming (ghost-sourced) nodes too.
-            let (rho_up, u_up, t_up, q_up) = (rho_in, u_in, t_in, q_in);
-            let tau_up = tau_in;
-
+            let (g_up, h_up) = if vn >= 0.0 {
+                (g_interior[k], h_interior[k])
+            } else {
+                (self.ghost_buf_g[k], self.ghost_buf_h[k])
+            };
             let (geq, heq) = self.collision.equilibrium_with_dof(
-                rho_up,
-                u_up,
-                t_up,
+                rho_in,
+                u_in,
+                t_in,
                 self.gas_r,
-                q_up,
+                q_in,
                 v,
                 self.dof_total,
             );
-            let g_face = (tau_up * g_up + dt_half * geq) / (tau_up + dt_half);
-            let h_face = (tau_up * h_up + dt_half * heq) / (tau_up + dt_half);
+            let g_face = (tau_in * g_up + dt_half * geq) / (tau_in + dt_half);
+            let h_face = (tau_in * h_up + dt_half * heq) / (tau_in + dt_half);
             self.face_flux_g[k] = g_face * vn;
             self.face_flux_h[k] = h_face * vn;
         }
@@ -1103,6 +1123,44 @@ mod tests {
             }
         }
         solver.update_moments();
+    }
+
+    #[test]
+    fn diffuse_wall_preserves_emitted_momentum_in_stiff_limit() {
+        let mut config = periodic_case(2, 2);
+        config.bcs.north = BoundaryKind::DiffuseWall {
+            temperature: 300.0,
+            wall_velocity: [50.0, 0.0],
+            accommodation: 1.0,
+        };
+        config.bcs.south = BoundaryKind::SpecularWall;
+        let (nodes, weights) = crate::velocity_grid::VelocityGrid2D::simpson(1800.0, 49);
+        let dist = Distribution::zeros(config.grid.ncells(), nodes, weights);
+        let mut solver = DugksSolver::new(&config, dist);
+        init_uniform(&mut solver, 1.0, [0.0, 0.0], 300.0);
+        let cell = solver.grid.idx(0, 1);
+        let dt = solver.cfl_dt(0.3);
+        solver.tau_scratch[cell] = dt / 100.0;
+        solver.compute_boundary_face_flux(cell, [0.0, 1.0], Edge::North, &config.bcs, dt);
+
+        let mut net_mass = 0.0;
+        let mut incoming_mass = 0.0;
+        let mut incoming_momentum = 0.0;
+        for (k, &[vx, vy]) in solver.dist.vgrid.iter().enumerate() {
+            let flux = solver.dist.vw[k] * solver.face_flux_g[k];
+            net_mass += flux;
+            if vy < 0.0 {
+                incoming_mass -= flux;
+                incoming_momentum -= vx * flux;
+            }
+        }
+        assert!(incoming_mass > 0.0);
+        assert!(net_mass.abs() < 1e-12 * incoming_mass);
+        let emitted_ux = incoming_momentum / incoming_mass;
+        assert!(
+            (emitted_ux - 50.0).abs() < 1e-6,
+            "emitted ux = {emitted_ux}"
+        );
     }
 
     #[test]
