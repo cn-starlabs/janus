@@ -104,9 +104,8 @@
 //! at the point of the write).
 
 use crate::bc;
-use crate::collision::{Collision, Shakhov};
+use crate::collision::Shakhov;
 use crate::gas_model::{create_gas_model, GasModel};
-use crate::maxwellian::DOF;
 use janus_core::config::{BoundaryKind, CaseConfig, Edge};
 use janus_core::distribution::Distribution;
 use janus_core::fields::MacroFields;
@@ -126,8 +125,8 @@ pub trait TimeStepper {
 ///   splitting — see the `// DESIGN:` comment on `step_scheme` for exactly
 ///   what is/isn't sub-stepped and why.
 /// - `Rk4`: Classical 4-stage Runge-Kutta method applied via operator
-///   splitting. Higher accuracy (4th order in smooth regions) for precise
-///   transient dynamics, at ~4x cost compared to Euler.
+///   splitting. The underlying transport and relaxation depend on dt,
+///   so these weights alone do not guarantee fourth-order accuracy.
 ///
 /// Reference: Shu, C.-W., Osher, S., "Efficient implementation of
 /// essentially non-oscillatory shock-capturing schemes", J. Comput. Phys.
@@ -166,10 +165,8 @@ struct UpwindState {
 }
 
 /// The DUGKS solver state: grid, gas/BC config, discrete velocity (g,h)
-/// distribution pair (double-buffered), macro fields, and preallocated
-/// scratch (face flux / ghost / relaxation-time buffers) so the step loop
-/// performs zero heap allocation beyond what is already preallocated at
-/// `new()`.
+/// distribution pair (double-buffered), macro fields, and reusable
+/// scratch. Runge–Kutta storage grows on first use of a scheme.
 pub struct DugksSolver {
     pub grid: Grid2D,
     pub gas_r: f64,
@@ -202,19 +199,9 @@ pub struct DugksSolver {
     face_flux_h: Vec<f64>, // len = nv, reused per face
     ghost_buf_g: Vec<f64>, // len = nv, reused per boundary face
     ghost_buf_h: Vec<f64>, // len = nv, reused per boundary face
-    // RK2/RK4 scratch buffers (preallocated once so stepping performs
-    // zero heap allocation in the hot path, same discipline as the rest of
-    // this struct's scratch buffers).
-    // RK2 stages:
-    rk2_stage_f: Vec<f64>, // len = ncells * nv, holds u^n snapshot for RK2 blending
-    rk2_stage_h: Vec<f64>, // len = ncells * nv
-    // RK4 stages (3 intermediate stages needed; stage 0 is dist.f, stage 4 is written to dist.f):
-    rk4_stage1_f: Vec<f64>, // len = ncells * nv, holds k1 or intermediate u^(1)
-    rk4_stage1_h: Vec<f64>, // len = ncells * nv
-    rk4_stage2_f: Vec<f64>, // len = ncells * nv, holds k2 or intermediate u^(2)
-    rk4_stage2_h: Vec<f64>, // len = ncells * nv
-    rk4_stage3_f: Vec<f64>, // len = ncells * nv, holds k3 or intermediate u^(3)
-    rk4_stage3_h: Vec<f64>, // len = ncells * nv
+    // Allocated on first use of each scheme, then reused.
+    rk_f: crate::rk::RkScratch,
+    rk_h: crate::rk::RkScratch,
     // Relaxation scratch: per-cell discrete equilibrium (g_eq, h_eq) at the
     // velocity nodes, reused by the discretely-conservative relaxation
     // correction (see `relax_conservative`). Length nv, no per-step alloc.
@@ -258,14 +245,8 @@ impl DugksSolver {
             face_flux_h: vec![0.0; nv],
             ghost_buf_g: vec![0.0; nv],
             ghost_buf_h: vec![0.0; nv],
-            rk2_stage_f: vec![0.0; ncells * nv],
-            rk2_stage_h: vec![0.0; ncells * nv],
-            rk4_stage1_f: vec![0.0; ncells * nv],
-            rk4_stage1_h: vec![0.0; ncells * nv],
-            rk4_stage2_f: vec![0.0; ncells * nv],
-            rk4_stage2_h: vec![0.0; ncells * nv],
-            rk4_stage3_f: vec![0.0; ncells * nv],
-            rk4_stage3_h: vec![0.0; ncells * nv],
+            rk_f: Default::default(),
+            rk_h: Default::default(),
             eq_g_scratch: vec![0.0; nv],
             eq_h_scratch: vec![0.0; nv],
         }
@@ -489,19 +470,20 @@ impl DugksSolver {
         // docs). Replaces the previous `Box<dyn BoundaryCondition>` in this
         // hot per-face-per-step path.
         let bc_kernel = bc::BoundaryConditionKernel::from_kind(config_bcs.get(edge));
-        let g_interior: Vec<f64> = self.dist.f[cin * nv..cin * nv + nv].to_vec();
-        let h_interior: Vec<f64> = self.dist.h[cin * nv..cin * nv + nv].to_vec();
-        let vgrid = self.dist.vgrid.clone();
-        let vw = self.dist.vw.clone();
-        bc_kernel.apply_gh(
-            &g_interior,
-            &h_interior,
-            &vgrid,
-            &vw,
+        let g_interior = &self.dist.f[cin * nv..cin * nv + nv];
+        let h_interior = &self.dist.h[cin * nv..cin * nv + nv];
+        let vgrid = &self.dist.vgrid;
+        let vw = &self.dist.vw;
+        bc_kernel.apply_gh_with_k(
+            g_interior,
+            h_interior,
+            vgrid,
+            vw,
             normal,
             self.gas_r,
             &mut self.ghost_buf_g,
             &mut self.ghost_buf_h,
+            self.dof_total - crate::maxwellian::D_DISCRETE,
         );
 
         let dt_half = 0.5 * dt;
@@ -584,108 +566,25 @@ impl DugksSolver {
     /// // non-stiff transport term), applied identically here for both the
     /// // 2D (`solver.rs`) and 3D (`solver3d.rs`) paths.
     fn step_rk2(&mut self, dt: f64, config_bcs: &janus_core::config::BoundaryAssignment) {
-        let n = self.dist.f.len();
-        debug_assert_eq!(n, self.rk2_stage_f.len());
-
-        // Stage 1: u1 = Euler_step(u^n, dt). Save u^n first (into
-        // rk2_stage_*, reused below as scratch after we no longer need the
-        // pre-step snapshot) so we can form the final 0.5*u^n + 0.5*u2 blend.
-        self.rk2_stage_f.copy_from_slice(&self.dist.f);
-        self.rk2_stage_h.copy_from_slice(&self.dist.h);
-        self.step(dt, config_bcs); // self.dist now holds u1
-
-        // Stage 2: u2 = Euler_step(u1, dt); blend u^{n+1} = 0.5*u^n + 0.5*u2.
-        self.step(dt, config_bcs); // self.dist now holds u2 = Euler_step(u1, dt)
-        for i in 0..n {
-            self.dist.f[i] = 0.5 * self.rk2_stage_f[i] + 0.5 * self.dist.f[i];
-            self.dist.h[i] = 0.5 * self.rk2_stage_h[i] + 0.5 * self.dist.h[i];
-        }
+        self.rk_f.save(&self.dist.f);
+        self.rk_h.save(&self.dist.h);
+        self.step(dt, config_bcs);
+        self.step(dt, config_bcs);
+        self.rk_f.finish_rk2(&mut self.dist.f);
+        self.rk_h.finish_rk2(&mut self.dist.h);
         self.update_moments();
     }
 
-    /// Classical 4-stage Runge-Kutta (RK4) time integration, applied via
-    /// operator splitting (see `TimeScheme` docs for the design rationale).
-    ///
-    /// The standard RK4 algorithm (Butcher tableau form):
-    /// ```text
-    /// k1 = L(u^n)
-    /// k2 = L(u^n + 0.5*dt*k1)
-    /// k3 = L(u^n + 0.5*dt*k2)
-    /// k4 = L(u^n + dt*k3)
-    /// u^{n+1} = u^n + (dt/6)*(k1 + 2*k2 + 2*k3 + k4)
-    /// ```
-    /// where `L(...)` is the full DUGKS step (transport + collision).
-    ///
-    /// Implementation: each RK stage re-applies the exact closed-form
-    /// relaxation at that stage's own frozen macro state (following the same
-    /// operator-splitting discipline as RK2), ensuring stiff collision
-    /// stability is preserved while raising transport accuracy to 4th order
-    /// in smooth regions.
+    /// Classical RK4 weights applied to the increments of the split kinetic step.
     fn step_rk4(&mut self, dt: f64, config_bcs: &janus_core::config::BoundaryAssignment) {
-        let n = self.dist.f.len();
-
-        debug_assert_eq!(n, self.rk4_stage1_f.len());
-        debug_assert_eq!(n, self.rk4_stage2_f.len());
-        debug_assert_eq!(n, self.rk4_stage3_f.len());
-
-        // Save u^n for blending and intermediate stages.
-        let u_n_f = self.dist.f.clone();
-        let u_n_h = self.dist.h.clone();
-
-        // Stage 1: k1 = L(u^n, dt)
-        self.step(dt, config_bcs);
-        self.rk4_stage1_f.copy_from_slice(&self.dist.f);
-        self.rk4_stage1_h.copy_from_slice(&self.dist.h);
-
-        // Stage 2: k2 = L(u^n + 0.5*dt*k1, dt)
-        // First, compute u^n + 0.5*dt*k1 (where k1 is the RHS: dist_new - dist_old).
-        // Since self.dist now holds the result after `self.step(dt, ...)`, we have:
-        // k1_f = (self.rk4_stage1_f - u_n) / dt (in principle), so:
-        // u^n + 0.5*dt*k1 = u_n + 0.5*(rk4_stage1 - u_n) = 0.5*u_n + 0.5*rk4_stage1
-        for i in 0..n {
-            self.dist.f[i] = 0.5 * u_n_f[i] + 0.5 * self.rk4_stage1_f[i];
-            self.dist.h[i] = 0.5 * u_n_h[i] + 0.5 * self.rk4_stage1_h[i];
+        self.rk_f.save(&self.dist.f);
+        self.rk_h.save(&self.dist.h);
+        for stage in 0..4 {
+            self.step(dt, config_bcs);
+            self.rk_f.advance_rk4(&mut self.dist.f, stage);
+            self.rk_h.advance_rk4(&mut self.dist.h, stage);
+            self.update_moments();
         }
-        self.update_moments();
-        self.step(dt, config_bcs);
-        self.rk4_stage2_f.copy_from_slice(&self.dist.f);
-        self.rk4_stage2_h.copy_from_slice(&self.dist.h);
-
-        // Stage 3: k3 = L(u^n + 0.5*dt*k2, dt)
-        for i in 0..n {
-            self.dist.f[i] = 0.5 * u_n_f[i] + 0.5 * self.rk4_stage2_f[i];
-            self.dist.h[i] = 0.5 * u_n_h[i] + 0.5 * self.rk4_stage2_h[i];
-        }
-        self.update_moments();
-        self.step(dt, config_bcs);
-        self.rk4_stage3_f.copy_from_slice(&self.dist.f);
-        self.rk4_stage3_h.copy_from_slice(&self.dist.h);
-
-        // Stage 4: k4 = L(u^n + dt*k3, dt)
-        for i in 0..n {
-            self.dist.f[i] = u_n_f[i] + (self.rk4_stage3_f[i] - u_n_f[i]);
-            self.dist.h[i] = u_n_h[i] + (self.rk4_stage3_h[i] - u_n_h[i]);
-        }
-        self.update_moments();
-        self.step(dt, config_bcs);
-
-        // Final blend: u^{n+1} = u^n + (dt/6)*(k1 + 2*k2 + 2*k3 + k4)
-        // Note: k1, k2, k3, k4 are stored as absolute values (u_result - u_input),
-        // so we reconstruct: u^{n+1} = u_n + (1/6)*(stage1 + 2*stage2 + 2*stage3 + 2*dist - u_n)
-        // Simplifying: u^{n+1} = (1/6)*u_n + (1/6)*stage1 + (1/3)*stage2 + (1/3)*stage3 + (1/3)*dist
-        for i in 0..n {
-            self.dist.f[i] = (1.0 / 6.0) * u_n_f[i]
-                + (1.0 / 6.0) * self.rk4_stage1_f[i]
-                + (1.0 / 3.0) * self.rk4_stage2_f[i]
-                + (1.0 / 3.0) * self.rk4_stage3_f[i]
-                + (1.0 / 6.0) * self.dist.f[i];
-            self.dist.h[i] = (1.0 / 6.0) * u_n_h[i]
-                + (1.0 / 6.0) * self.rk4_stage1_h[i]
-                + (1.0 / 3.0) * self.rk4_stage2_h[i]
-                + (1.0 / 3.0) * self.rk4_stage3_h[i]
-                + (1.0 / 6.0) * self.dist.h[i];
-        }
-        self.update_moments();
     }
 
     /// One explicit DUGKS step: face reconstruction + flux + FV update +
@@ -1397,11 +1296,20 @@ mod tests {
 
     #[test]
     fn rk2_scheme_conserves_and_stays_finite_on_periodic_domain() {
+        check_rk_conservation(crate::solver::TimeScheme::Rk2);
+    }
+
+    #[test]
+    fn rk4_preserves_periodic_mass_and_energy() {
+        check_rk_conservation(crate::solver::TimeScheme::Rk4);
+    }
+
+    fn check_rk_conservation(scheme: crate::solver::TimeScheme) {
         let config = periodic_case(4, 4);
         let (vgrid, vw) = crate::velocity_grid::VelocityGrid2D::simpson(2000.0, 17);
         let dist = Distribution::zeros(config.grid.ncells(), vgrid, vw);
         let mut solver = DugksSolver::new(&config, dist);
-        solver.scheme = TimeScheme::Rk2;
+        solver.scheme = scheme;
         init_uniform(&mut solver, 1.0, [20.0, -10.0], 300.0);
         let c0 = solver.grid.idx(1, 1);
         let nv = solver.dist.nv;

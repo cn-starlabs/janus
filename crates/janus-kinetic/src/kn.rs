@@ -17,20 +17,24 @@ use janus_core::grid::Grid2D;
 /// current density field (central differences on the interior, one-sided at
 /// boundaries) and per-cell mean free path.
 ///
-/// `mu` and `t` are per-cell already-known viscosity/temperature (caller
-/// passes precomputed arrays to avoid recomputation); `r_gas` the specific
-/// gas constant.
+/// Uses the monatomic temperature convention for existing callers.
 pub fn update_kn_loc(grid: &Grid2D, fields: &mut MacroFields, mu: &[f64], r_gas: f64) {
+    update_kn_with_dof(grid, fields, mu, r_gas, crate::maxwellian::DOF);
+}
+
+pub(crate) fn update_kn_with_dof(
+    grid: &Grid2D,
+    fields: &mut MacroFields,
+    mu: &[f64],
+    r_gas: f64,
+    dof: f64,
+) {
     let nx = grid.nx;
     let ny = grid.ny;
     let dx = grid.dx;
     let dy = grid.dy;
 
-    // Read rho/T into locals first (avoid aliasing kn_loc write with rho read
-    // in the same struct — MacroFields fields are independent Vecs so this
-    // is not strictly required, but keeping local copies makes intent clear
-    // and avoids any accidental future aliasing bug).
-    let rho = fields.rho.clone();
+    let rho = &fields.rho;
 
     for j in 0..ny {
         for i in 0..nx {
@@ -72,7 +76,7 @@ pub fn update_kn_loc(grid: &Grid2D, fields: &mut MacroFields, mu: &[f64], r_gas:
             let drho_dy = (rho_n - rho_s) / (2.0 * dy);
             let grad_mag = (drho_dx * drho_dx + drho_dy * drho_dy).sqrt();
 
-            let t_c = fields.temperature(c, r_gas, crate::maxwellian::DOF);
+            let t_c = fields.temperature(c, r_gas, dof);
             let mu_c = mu[c];
             // Mean free path from kinetic theory (consistent with the VHS
             // viscosity law used throughout this crate); shared with

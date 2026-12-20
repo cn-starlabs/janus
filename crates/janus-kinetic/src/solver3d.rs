@@ -56,6 +56,7 @@
 use crate::bc3d::BoundaryConditionKernel3D;
 use crate::collision3d::{Collision3D, Shakhov3D};
 use crate::gas_model::{create_gas_model, GasModel};
+#[cfg(test)]
 use crate::maxwellian3d::DOF;
 use janus_core::config::{BoundaryAssignment3D, BoundaryKind3D, CaseConfig3D, Face};
 use janus_core::distribution::Distribution3D;
@@ -105,11 +106,8 @@ pub struct DugksSolver3D {
     tau_scratch: Vec<f64>,
     face_flux: Vec<f64>, // len = nv, reused per face
     ghost_buf: Vec<f64>, // len = nv, reused per boundary face
-    // RK2/RK4 preallocated scratch (zero heap allocation in the step path).
-    rk2_stage_f: Vec<f64>,  // len = ncells * nv
-    rk4_stage1_f: Vec<f64>, // len = ncells * nv, for RK4
-    rk4_stage2_f: Vec<f64>, // len = ncells * nv, for RK4
-    rk4_stage3_f: Vec<f64>, // len = ncells * nv, for RK4
+    // Allocated on first use of each scheme, then reused.
+    rk_f: crate::rk::RkScratch,
     // Pre-floor conservation target per cell: [rho, px, py, pz, e, qx, qy, qz]
     // captured after transport but BEFORE the positivity floor, so the
     // conservative relaxation correction restores the transport-conserved
@@ -153,10 +151,7 @@ impl DugksSolver3D {
             tau_scratch: vec![0.0; ncells],
             face_flux: vec![0.0; nv],
             ghost_buf: vec![0.0; nv],
-            rk2_stage_f: vec![0.0; ncells * nv],
-            rk4_stage1_f: vec![0.0; ncells * nv],
-            rk4_stage2_f: vec![0.0; ncells * nv],
-            rk4_stage3_f: vec![0.0; ncells * nv],
+            rk_f: Default::default(),
             relax_tgt: vec![[0.0; 8]; ncells],
         }
     }
@@ -357,13 +352,13 @@ impl DugksSolver3D {
         let tau_in = self.tau_scratch[cin];
 
         let bc_kernel = BoundaryConditionKernel3D::from_kind(config_bcs.get(face));
-        let f_interior: Vec<f64> = self.dist.f[cin * nv..cin * nv + nv].to_vec();
-        let vgrid = self.dist.vgrid.clone();
-        let vw = self.dist.vw.clone();
+        let f_interior = &self.dist.f[cin * nv..cin * nv + nv];
+        let vgrid = &self.dist.vgrid;
+        let vw = &self.dist.vw;
         bc_kernel.apply(
-            &f_interior,
-            &vgrid,
-            &vw,
+            f_interior,
+            vgrid,
+            vw,
             normal,
             self.gas_r,
             &mut self.ghost_buf,
@@ -410,69 +405,21 @@ impl DugksSolver3D {
     /// Reference: Shu & Osher, J. Comput. Phys. 77, 439-471 (1988); Gottlieb,
     /// Shu & Tadmor, SIAM Rev. 43, 89-112 (2001).
     fn step_rk2(&mut self, dt: f64, config_bcs: &BoundaryAssignment3D) {
-        let n = self.dist.f.len();
-        debug_assert_eq!(n, self.rk2_stage_f.len());
-
-        self.rk2_stage_f.copy_from_slice(&self.dist.f); // save u^n
-        self.step(dt, config_bcs); // self.dist now holds u1 = Euler_step(u^n, dt)
-        self.step(dt, config_bcs); // self.dist now holds u2 = Euler_step(u1, dt)
-        for i in 0..n {
-            self.dist.f[i] = 0.5 * self.rk2_stage_f[i] + 0.5 * self.dist.f[i];
-        }
+        self.rk_f.save(&self.dist.f);
+        self.step(dt, config_bcs);
+        self.step(dt, config_bcs);
+        self.rk_f.finish_rk2(&mut self.dist.f);
         self.update_moments();
     }
 
-    /// Classical 4-stage Runge-Kutta (RK4) time integration, applied via
-    /// operator splitting (see `solver::TimeScheme` docs). This 3D version
-    /// mirrors `DugksSolver::step_rk4` (2D) exactly, adapted to use only f
-    /// (no separate h collision distribution).
+    /// Classical RK4 weights applied to the increments of the split kinetic step.
     fn step_rk4(&mut self, dt: f64, config_bcs: &BoundaryAssignment3D) {
-        let n = self.dist.f.len();
-
-        debug_assert_eq!(n, self.rk4_stage1_f.len());
-        debug_assert_eq!(n, self.rk4_stage2_f.len());
-        debug_assert_eq!(n, self.rk4_stage3_f.len());
-
-        // Save u^n for blending and intermediate stages.
-        let u_n_f = self.dist.f.clone();
-
-        // Stage 1: k1 = L(u^n, dt)
-        self.step(dt, config_bcs);
-        self.rk4_stage1_f.copy_from_slice(&self.dist.f);
-
-        // Stage 2: k2 = L(u^n + 0.5*dt*k1, dt)
-        for i in 0..n {
-            self.dist.f[i] = 0.5 * u_n_f[i] + 0.5 * self.rk4_stage1_f[i];
+        self.rk_f.save(&self.dist.f);
+        for stage in 0..4 {
+            self.step(dt, config_bcs);
+            self.rk_f.advance_rk4(&mut self.dist.f, stage);
+            self.update_moments();
         }
-        self.update_moments();
-        self.step(dt, config_bcs);
-        self.rk4_stage2_f.copy_from_slice(&self.dist.f);
-
-        // Stage 3: k3 = L(u^n + 0.5*dt*k2, dt)
-        for i in 0..n {
-            self.dist.f[i] = 0.5 * u_n_f[i] + 0.5 * self.rk4_stage2_f[i];
-        }
-        self.update_moments();
-        self.step(dt, config_bcs);
-        self.rk4_stage3_f.copy_from_slice(&self.dist.f);
-
-        // Stage 4: k4 = L(u^n + dt*k3, dt)
-        for i in 0..n {
-            self.dist.f[i] = u_n_f[i] + (self.rk4_stage3_f[i] - u_n_f[i]);
-        }
-        self.update_moments();
-        self.step(dt, config_bcs);
-
-        // Final blend: u^{n+1} = u^n + (1/6)*(k1 + 2*k2 + 2*k3 + k4)
-        // = (1/6)*u_n + (1/6)*stage1 + (1/3)*stage2 + (1/3)*stage3 + (1/6)*dist
-        for i in 0..n {
-            self.dist.f[i] = (1.0 / 6.0) * u_n_f[i]
-                + (1.0 / 6.0) * self.rk4_stage1_f[i]
-                + (1.0 / 3.0) * self.rk4_stage2_f[i]
-                + (1.0 / 3.0) * self.rk4_stage3_f[i]
-                + (1.0 / 6.0) * self.dist.f[i];
-        }
-        self.update_moments();
     }
 
     /// One explicit DUGKS step across all 6 faces + Shakhov relaxation.
@@ -1263,13 +1210,22 @@ mod tests {
     // conservative, consistent with the 2D RK2 test which always passed.
     #[test]
     fn rk2_scheme_conserves_and_stays_finite_3d() {
+        check_rk_conservation(crate::solver::TimeScheme::Rk2);
+    }
+
+    #[test]
+    fn rk4_preserves_periodic_mass_and_energy() {
+        check_rk_conservation(crate::solver::TimeScheme::Rk4);
+    }
+
+    fn check_rk_conservation(scheme: crate::solver::TimeScheme) {
         let config = periodic_case(3, 3, 3);
         let u_flow = [5.0, -3.0, 2.0];
         let (vgrid, vw) =
             crate::velocity_grid3d::VelocityGrid3D::gauss_hermite(287.0, 400.0, u_flow, 8);
         let dist = Distribution3D::zeros(config.grid.ncells(), vgrid, vw);
         let mut solver = DugksSolver3D::new(&config, dist);
-        solver.scheme = crate::solver::TimeScheme::Rk2;
+        solver.scheme = scheme;
         init_uniform(&mut solver, 1.2, u_flow, 320.0);
 
         let before = solver.totals();

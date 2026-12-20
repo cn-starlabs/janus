@@ -99,8 +99,7 @@
 //!    round-off), which is what the `tests` module in this file (and
 //!    `tests/particle_conservation.rs`) assert over many steps.
 
-use crate::collision::Collision;
-use crate::kn::update_kn_loc;
+use crate::kn::update_kn_with_dof;
 use crate::particles::{Particles, Rng};
 use crate::solver::DugksSolver;
 use janus_core::config::CaseConfig;
@@ -197,6 +196,8 @@ pub struct UgkwpSolver {
     pub kernel: FluxKernel,
     rng: Rng,
     mu_scratch: Vec<f64>,
+    deposits: Vec<[f64; 4]>,
+    collision_indices: Vec<usize>,
     /// Scratch: per-cell UGKWP free-transport/particle mass fraction
     /// `p_free = exp(-dt/tau)`, recomputed every step from the *pre-step*
     /// (post-wave-update) relaxation time. This is the actual physical
@@ -217,10 +218,12 @@ impl UgkwpSolver {
         let ncells = config.grid.ncells();
         Self {
             wave,
-            particles: Particles::with_capacity(ncells * PARTICLES_PER_CELL),
+            particles: Particles::default(),
             kn_threshold: DEFAULT_KN_THRESHOLD,
             kernel: FluxKernel::Ugkwp,
             rng: Rng::new(seed),
+            deposits: Vec::new(),
+            collision_indices: Vec::new(),
             mu_scratch: vec![0.0; ncells],
             p_free_scratch: vec![0.0; ncells],
             tau_scratch: vec![0.0; ncells],
@@ -272,7 +275,7 @@ impl UgkwpSolver {
     }
 
     /// Recompute `kn_loc` for every cell from the current wave macro state.
-    fn refresh_kn(&mut self) {
+    pub fn refresh_kn(&mut self) {
         let ncells = self.wave.grid.ncells();
         for c in 0..ncells {
             let rho = self.wave.fields.rho[c];
@@ -282,11 +285,12 @@ impl UgkwpSolver {
                 .temperature(c, self.wave.gas_r, self.wave.dof_total);
             self.mu_scratch[c] = self.wave.gas_model.viscosity(rho, t);
         }
-        update_kn_loc(
+        update_kn_with_dof(
             &self.wave.grid,
             &mut self.wave.fields,
             &self.mu_scratch,
             self.wave.gas_r,
+            self.wave.dof_total,
         );
     }
 
@@ -355,21 +359,9 @@ impl UgkwpSolver {
         //      first (undoes any previous step's wave-fraction scale-down
         //      so nothing is double counted), then clear the particle
         //      buffer.
-        // Recombine particles back into the wave DISTRIBUTION (f, h), not the
-        // macro field. The macro fields are DERIVED quantities recomputed from f
-        // by `update_moments` every `wave.step`, so scaling/adding to them (as
-        // the previous code did) is silently discarded on the next step — the
-        // wave keeps its full mass while the particles also carry their fraction,
-        // creating mass geometrically (dominant in the free-molecular p_free->1
-        // limit). We instead add each cell's particle mass by PROPORTIONALLY
-        // scaling that cell's distribution: exact in mass by construction, and
-        // exact in momentum/energy too when the particle and wave populations
-        // share the cell's (u, T) — which holds because the particles were
-        // sampled from that same macroscopic state. `fields` are current here
-        // (wave.step ended with update_moments). `mu_scratch` is free at this
-        // point (last used by refresh_kn above) and is reused as the per-cell
-        // particle-mass accumulator.
-        {
+        // A wave-only step already has current moments. Recombine only
+        // when there are particles from a previous split.
+        if !self.particles.is_empty() {
             let nv = self.wave.dist.nv;
             // Accumulate per-cell particle EXTENSIVE moments (mass, momentum,
             // energy). Proportional scaling of the wave would only carry the
@@ -381,31 +373,30 @@ impl UgkwpSolver {
             // fraction residual (the wave distribution is overwritten, not
             // scaled) — the wave's non-equilibrium structure in these rarefied,
             // particle-carrying cells is represented by the particles anyway.
-            let mut pmass = vec![0.0f64; ncells];
-            let mut pmx = vec![0.0f64; ncells];
-            let mut pmy = vec![0.0f64; ncells];
-            let mut pe = vec![0.0f64; ncells];
+            self.deposits.resize(ncells, [0.0; 4]);
+            self.deposits.fill([0.0; 4]);
             for pi in 0..self.particles.len() {
                 let cc = self.particles.cell[pi] as usize;
                 if cc < ncells {
                     let w = self.particles.weight[pi];
                     let vv = self.particles.vel[pi];
                     let z = self.particles.zeta[pi];
-                    pmass[cc] += w;
-                    pmx[cc] += w * vv[0];
-                    pmy[cc] += w * vv[1];
-                    pe[cc] += w * (0.5 * (vv[0] * vv[0] + vv[1] * vv[1]) + 0.5 * z * z);
+                    self.deposits[cc][0] += w;
+                    self.deposits[cc][1] += w * vv[0];
+                    self.deposits[cc][2] += w * vv[1];
+                    self.deposits[cc][3] +=
+                        w * (0.5 * (vv[0] * vv[0] + vv[1] * vv[1]) + 0.5 * z * z);
                 }
             }
             for c in 0..ncells {
-                if pmass[c] <= 0.0 {
+                if self.deposits[c][0] <= 0.0 {
                     continue;
                 }
                 // Recombined EXTENSIVE moments = wave field (density*vol) + particles.
-                let m = self.wave.fields.rho[c] * vol + pmass[c];
-                let mx = self.wave.fields.mom[0][c] * vol + pmx[c];
-                let my = self.wave.fields.mom[1][c] * vol + pmy[c];
-                let e = self.wave.fields.energy[c] * vol + pe[c];
+                let m = self.wave.fields.rho[c] * vol + self.deposits[c][0];
+                let mx = self.wave.fields.mom[0][c] * vol + self.deposits[c][1];
+                let my = self.wave.fields.mom[1][c] * vol + self.deposits[c][2];
+                let e = self.wave.fields.energy[c] * vol + self.deposits[c][3];
                 if m <= 0.0 {
                     continue;
                 }
@@ -493,7 +484,7 @@ impl UgkwpSolver {
                 let t = self.wave.fields.temperature(c, r_gas, self.wave.dof_total);
                 let center = grid.center(i, j);
                 let half_extent = [grid.dx * 0.5, grid.dy * 0.5];
-                self.particles.sample_cell(
+                self.particles.sample_cell_with_dof(
                     &mut self.rng,
                     c as u32,
                     center,
@@ -503,6 +494,7 @@ impl UgkwpSolver {
                     u,
                     t,
                     r_gas,
+                    self.wave.dof_total,
                 );
                 // Remove exactly the sampled (p_free) fraction of mass/
                 // momentum/energy from the wave field, leaving the
@@ -521,6 +513,9 @@ impl UgkwpSolver {
                     self.wave.dist.h[c * nv + k] *= keep;
                 }
             }
+        }
+        if self.particles.is_empty() {
+            return;
         }
         // Refresh macro fields from the (now split-scaled) wave distribution so
         // `totals()` and the next step's `wave.step` see the correct wave
@@ -575,9 +570,6 @@ impl UgkwpSolver {
         let oy = grid.origin[1];
         use janus_core::config::BoundaryKind;
 
-        // Per-edge accommodation coefficient: DiffuseWall => 1.0 (full
-        // accommodation, matching `bc::DiffuseWall`'s always-full-
-        // accommodation construction); irrelevant for other kinds.
         #[inline]
         fn is_periodic(k: &BoundaryKind) -> bool {
             matches!(k, BoundaryKind::Periodic)
@@ -601,12 +593,7 @@ impl UgkwpSolver {
         let on_boundary = |p: &mut [f64; 2], v: &mut [f64; 2], zeta: &mut f64, rng: &mut Rng| {
             // x-direction (west/east edges, outward normals [-1,0]/[1,0])
             if west_periodic && east_periodic {
-                while p[0] < ox {
-                    p[0] += lx;
-                }
-                while p[0] >= ox + lx {
-                    p[0] -= lx;
-                }
+                p[0] = crate::particles::wrap_periodic(p[0], ox, lx);
             } else if p[0] < ox {
                 if is_absorbing(&config_bcs.west) {
                     return false;
@@ -623,6 +610,7 @@ impl UgkwpSolver {
                         wall_velocity,
                         temperature,
                         r_gas,
+                        self.wave.dof_total,
                         accommodation,
                         v,
                         zeta,
@@ -647,6 +635,7 @@ impl UgkwpSolver {
                         wall_velocity,
                         temperature,
                         r_gas,
+                        self.wave.dof_total,
                         accommodation,
                         v,
                         zeta,
@@ -658,12 +647,7 @@ impl UgkwpSolver {
             }
             // y-direction (south/north edges, outward normals [0,-1]/[0,1])
             if south_periodic && north_periodic {
-                while p[1] < oy {
-                    p[1] += ly;
-                }
-                while p[1] >= oy + ly {
-                    p[1] -= ly;
-                }
+                p[1] = crate::particles::wrap_periodic(p[1], oy, ly);
             } else if p[1] < oy {
                 if is_absorbing(&config_bcs.south) {
                     return false;
@@ -680,6 +664,7 @@ impl UgkwpSolver {
                         wall_velocity,
                         temperature,
                         r_gas,
+                        self.wave.dof_total,
                         accommodation,
                         v,
                         zeta,
@@ -704,6 +689,7 @@ impl UgkwpSolver {
                         wall_velocity,
                         temperature,
                         r_gas,
+                        self.wave.dof_total,
                         accommodation,
                         v,
                         zeta,
@@ -757,7 +743,6 @@ impl UgkwpSolver {
         // `tau_scratch` itself is preallocated and unchanged for the rest
         // of this step).
         let tau_per_cell: &[f64] = &self.tau_scratch;
-        let mut idx_to_collide = Vec::new();
         self.particles.mark_for_collision(
             &mut self.rng,
             |cell| {
@@ -777,7 +762,7 @@ impl UgkwpSolver {
                 }
             },
             dt,
-            &mut idx_to_collide,
+            &mut self.collision_indices,
         );
 
         // Batched moment-matched redraw per cell among the particles marked
@@ -788,7 +773,7 @@ impl UgkwpSolver {
         // redraw does not change that subset's total momentum/energy).
         redraw_collided_particles(
             &mut self.particles,
-            &idx_to_collide,
+            &mut self.collision_indices,
             &mut self.rng,
             r_gas,
             self.wave.dof_total,
@@ -845,6 +830,7 @@ fn sample_wall_reemission(
     wall_velocity: [f64; 2],
     temperature: f64,
     r_gas: f64,
+    dof_total: f64,
     accommodation: f64,
     v: &mut [f64; 2],
     zeta: &mut f64,
@@ -879,7 +865,7 @@ fn sample_wall_reemission(
 
         v[0] = wall_velocity[0] + inward[0] * c_n + tangent[0] * c_t;
         v[1] = wall_velocity[1] + inward[1] * c_n + tangent[1] * c_t;
-        *zeta = std_dev * rng.normal();
+        *zeta = (dof_total - 2.0).sqrt() * std_dev * rng.normal();
     } else {
         v[0] = specular[0];
         v[1] = specular[1];
@@ -895,7 +881,7 @@ fn sample_wall_reemission(
 /// summed moments of the particles it touches.
 fn redraw_collided_particles(
     particles: &mut Particles,
-    indices: &[usize],
+    indices: &mut [usize],
     rng: &mut Rng,
     r_gas: f64,
     dof_total: f64,
@@ -903,26 +889,15 @@ fn redraw_collided_particles(
     if indices.is_empty() {
         return;
     }
-    // Group indices by cell (small helper allocation here is fine: this
-    // happens once per step, not per particle in the transport/deposit hot
-    // loops, and the spec's "no per-step allocation" mandate targets the
-    // innermost flux/transport kernels specifically).
-    use std::collections::HashMap;
-    let mut by_cell: HashMap<u32, Vec<usize>> = HashMap::new();
-    for &i in indices {
-        by_cell.entry(particles.cell[i]).or_default().push(i);
-    }
-
-    for (_cell, idxs) in by_cell {
-        let n = idxs.len();
-        if n == 0 {
-            continue;
-        }
+    // A fixed cell and particle order makes RNG consumption reproducible.
+    // Reuse the collision list instead of allocating per-cell buckets.
+    indices.sort_unstable_by_key(|&i| (particles.cell[i], i));
+    for idxs in indices.chunk_by(|&a, &b| particles.cell[a] == particles.cell[b]) {
         let mut mass = 0.0;
         let mut px = 0.0;
         let mut py = 0.0;
         let mut e2 = 0.0; // sum w*(|v|^2 + zeta^2), used for temperature target
-        for &i in &idxs {
+        for &i in idxs {
             let w = particles.weight[i];
             mass += w;
             px += w * particles.vel[i][0];
@@ -932,14 +907,14 @@ fn redraw_collided_particles(
             continue;
         }
         let u = [px / mass, py / mass];
-        for &i in &idxs {
+        for &i in idxs {
             let w = particles.weight[i];
             let cx = particles.vel[i][0] - u[0];
             let cy = particles.vel[i][1] - u[1];
             e2 += w * (cx * cx + cy * cy + particles.zeta[i] * particles.zeta[i]);
         }
         // T from equipartition over the gas model's total DOF:
-        let t = (e2 / mass) / dof_total;
+        let t = (e2 / mass) / (dof_total * r_gas);
         let std_dev = (r_gas * t).max(0.0).sqrt();
 
         // Draw fresh velocities/zeta, then rescale (same trick as
@@ -948,23 +923,23 @@ fn redraw_collided_particles(
         // choice: the redraw represents relaxation toward the local
         // Maxwellian shape while a BGK-type collision conserves mass/
         // momentum/energy of the colliding population exactly).
-        for &i in &idxs {
+        for &i in idxs {
             particles.vel[i][0] = u[0] + std_dev * rng.normal();
             particles.vel[i][1] = u[1] + std_dev * rng.normal();
-            particles.zeta[i] = std_dev * rng.normal();
+            particles.zeta[i] = (dof_total - 2.0).sqrt() * std_dev * rng.normal();
         }
         let mut mom2 = [0.0, 0.0];
-        for &i in &idxs {
+        for &i in idxs {
             mom2[0] += particles.weight[i] * particles.vel[i][0];
             mom2[1] += particles.weight[i] * particles.vel[i][1];
         }
         let u2 = [mom2[0] / mass, mom2[1] / mass];
-        for &i in &idxs {
+        for &i in idxs {
             particles.vel[i][0] += u[0] - u2[0];
             particles.vel[i][1] += u[1] - u2[1];
         }
         let mut e3 = 0.0;
-        for &i in &idxs {
+        for &i in idxs {
             let w = particles.weight[i];
             let cx = particles.vel[i][0] - u[0];
             let cy = particles.vel[i][1] - u[1];
@@ -972,7 +947,7 @@ fn redraw_collided_particles(
         }
         if e3 > 1e-300 {
             let scale = (e2 / e3).sqrt();
-            for &i in &idxs {
+            for &i in idxs {
                 let cx = (particles.vel[i][0] - u[0]) * scale;
                 let cy = (particles.vel[i][1] - u[1]) * scale;
                 particles.vel[i][0] = u[0] + cx;
@@ -1016,7 +991,8 @@ fn set_conservative_equilibrium_2d(
     for k in 0..nv {
         let v = vgrid[k];
         let w = vw[k];
-        let (g, hh) = crate::maxwellian::gh_equilibrium(tgt_rho, u, t, r_gas, v);
+        let (g, hh) =
+            crate::maxwellian::gh_equilibrium_with_k(tgt_rho, u, t, r_gas, v, dof_total - 2.0);
         f[k] = g;
         h[k] = hh;
         let (vx, vy) = (v[0], v[1]);
@@ -1107,6 +1083,7 @@ mod tests {
             [0.0, 0.0],
             300.0,
             287.0,
+            3.0,
             0.0,
             &mut v,
             &mut zeta,
@@ -1523,6 +1500,7 @@ mod tests {
                 wall_velocity,
                 temperature,
                 r_gas,
+                3.0,
                 1.0,
                 &mut v,
                 &mut zeta,

@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Janus · Flow explorer</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f3f5f6;color:#172e3b;font:15px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1120px,95%);margin:24px auto}
+header,section,.line,.controls{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{margin-bottom:20px}
+h1,h2,p{margin:0}
+h1{font-size:clamp(23px,4vw,32px);letter-spacing:-.04em}
+h2{font-size:16px}
+small,.line,p{font-size:13px;color:#516675}
+small{font-weight:650;letter-spacing:.09em;text-transform:uppercase}
+section,article,aside{min-width:0;background:white;border:1px solid #d6dfe3;border-radius:12px;padding:18px}
+section{margin-bottom:14px}
+button,select{font:inherit;border:1px solid #bacbd3;border-radius:7px;background:white;padding:7px 12px;color:inherit;cursor:pointer}
+button{color:white;background:#125c64;border-color:#125c64;min-width:76px}
+button:disabled{opacity:.5}
+input{accent-color:#125c64}
+input[type=range]{flex:1;min-width:100px;cursor:pointer}
+.grid{display:grid;grid-template-columns: minmax(0,1.75fr) minmax(300px,1fr);gap:14px}
+.stage{display:grid;grid-template-columns:minmax(0,1fr);place-items:center;min-height:110px;background:#edf2f4;border-radius:6px;margin:12px 0;padding:14px}
+#plane{min-width:0;position:relative;max-width:100%;outline:1px solid #10293736;cursor:crosshair}
+canvas{position:absolute;inset:0;display:block;width:100%;height:100%;image-rendering:pixelated}
+#row,#probe{position:absolute;pointer-events:none}
+#row{width:100%;border-top:1px dashed white;box-shadow:0 1px 0 #031f38a8}
+#probe{height:12px;width:12px;border-radius:50%;border:2px solid white;box-shadow:0 0 0 2px #12283e;transform:translate(-50%,-50%)}
+#bar{height:10px;border-radius:3px;margin:8px 0 4px}
+#value{font-size:clamp(22px,3vw,32px);font-weight:650;letter-spacing:-.02em;color:#125c64;overflow-wrap:anywhere}
+hr{margin:20px 0;border:none;border-top:1px solid #dde5e8}
+svg{display:block;width:100%;margin:12px 0 4px}
+footer{margin-top:12px}
+@media(max-width:780px){.grid{grid-template-columns:minmax(0,1fr)}section,article,aside{padding:12px}.stage{min-height:92px}}
+</style>
+<main>
+<header>
+<div><small>Janus &nbsp; / &nbsp; 2D kinetic flow</small><h1>Flow explorer</h1></div>
+<div class="controls">
+<select id="field" aria-label="Field">
+<option value="rho">Wave density · kg/m³</option>
+<option value="temperature">Wave temperature · K</option>
+<option value="speed">Wave speed · m/s</option>
+<option value="ux">X velocity · m/s</option>
+<option value="uy">Y velocity · m/s</option>
+<option value="kn_loc">Local Knudsen number</option>
+<option value="p_free">Free transport fraction</option>
+<option value="particle_count_density">Particles per cell</option>
+</select>
+<label><input type="checkbox" id="lock" checked> Fixed scale</label>
+</div>
+</header>
+<section aria-label="Playback">
+<button id="play">Play</button>
+<input id="timeline" type="range" min="0" value="0" aria-label="Output frame">
+<output id="stamp"></output>
+</section>
+<div class="grid">
+<article>
+<div class="line"><h2 id="dims"></h2><span>+y ↑ &nbsp; +x →</span></div>
+<div class="stage">
+<div id="plane" tabindex="0" role="group" aria-label="Field map. Move the probe with the arrow keys.">
+<canvas id="map"></canvas><div id="row"></div><div id="probe"></div>
+</div>
+</div>
+<div class="line"><span id="scale"></span><span id="unit"></span></div>
+<div id="bar"></div>
+<div class="line"><span id="low"></span><span id="high"></span></div>
+</article>
+<aside>
+<small id="cell"></small>
+<div id="value"></div>
+<p id="location"></p>
+<hr>
+<h2>Horizontal profile</h2>
+<p id="profileLabel"></p>
+<svg viewBox="0 0 360 184" role="img" aria-label="Field along the selected row">
+<path d="M92,10H350 M92,83H350 M92,156H350" stroke="#d6e0e6"/>
+<g fill="#516675" font-size="12">
+<text id="top" x="0" y="15"></text><text id="bottom" x="0" y="159"></text>
+<text id="left" x="92" y="179"></text><text id="right" x="350" y="179" text-anchor="end"></text>
+</g>
+<polyline id="curve" fill="none" stroke="#12747b" stroke-width="2.5" stroke-linejoin="round"/>
+<circle id="point" r="5" stroke="white" stroke-width="1.5" fill="#125c64"/>
+</svg>
+<hr>
+<p>Point at the map or focus it and use the arrow keys. The dashed line marks the sampled row. Fix the scale to compare all saved frames.</p>
+</aside>
+</div>
+<footer><p>Wave fields exclude explicit particles. The timeline advances one saved frame at a time. Times are in seconds and coordinates in meters.</p></footer>
+</main>
+<script>
+"use strict";
+const grid = /*DATA*/
+const [[nx,ny],[dx,dy],[ox,oy]] = grid;
+const el = id => document.getElementById(id);
+const show = (id,text) => { el(id).textContent = text; };
+const fmt = x => Number(x.toPrecision(5)).toString();
+const field = el("field"), timeline = el("timeline"), plane = el("plane"), map = el("map");
+const ctx = map.getContext("2d");
+map.width = nx;
+map.height = ny;
+const image = ctx.createImageData(nx,ny);
+const aspect = nx*dx/(ny*dy);
+plane.style.aspectRatio = String(aspect);
+plane.style.width = Math.max(1,420*aspect)+"px";
+const colors = [[68,1,84],[59,82,139],[33,145,140],[94,201,98],[253,231,37]];
+const cssColor = c => "rgb("+c.join(",")+")";
+const gradient = "linear-gradient(to right,"+colors.map(cssColor).join(",")+")";
+const palette = Array.from({length:256},(_,i)=>{
+    const t=i*4/255, j=Math.min(3,Math.floor(t));
+    return colors[j].map((v,k)=>Math.round(v+(colors[j+1][k]-v)*(t-j)));
+});
+timeline.max = frames.length-1;
+timeline.value = timeline.max;
+el("play").disabled = timeline.max === "0";
+show("dims",nx+" × "+ny+" cells");
+show("left",fmt(ox)+" m");
+show("right",fmt(ox+nx*dx)+" m");
+let x=Math.floor(nx/2), y=Math.floor(ny/2), current, lo, hi, unit, timer;
+function sample(frame,c) {
+    const key = field.value;
+    if (key==="ux" || key==="uy" || key==="speed") {
+        const rho = frame.rho[c];
+        if (rho<=0) return 0;
+        const u=frame.mom_x[c]/rho, v=frame.mom_y[c]/rho;
+        return key==="ux" ? u : key==="uy" ? v : Math.hypot(u,v);
+    }
+    return frame[key][c];
+}
+const limits = new Map();
+function bounds() {
+    const fixed = el("lock").checked;
+    const key = field.value+":"+(fixed?"all":timeline.value);
+    if (!limits.has(key)) {
+        let min=Infinity, max=-Infinity;
+        for (const f of fixed ? frames : [current]) {
+            for(let c=0;c<nx*ny;c++){
+                const v=sample(f,c);
+                min=Math.min(min,v);
+                max=Math.max(max,v);
+            }
+        }
+        limits.set(key,[min,max]);
+    }
+    return limits.get(key);
+}
+function ratio(v) { return hi===lo ? 0.5 : Math.min(1,Math.max(0,(v-lo)/(hi-lo))); }
+function inspect() {
+    const px=(x+0.5)/nx, py=1-(y+0.5)/ny;
+    el("row").style.top=el("probe").style.top=py*100+"%";
+    el("probe").style.left=px*100+"%";
+    show("cell","Cell  "+x+"  /  "+y);
+    show("value",fmt(sample(current,y*nx+x))+" "+unit);
+    show("location","x = "+fmt(ox+(x+0.5)*dx)+" m   ·   y = "+fmt(oy+(y+0.5)*dy)+" m");
+    show("profileLabel",field.selectedOptions[0].textContent+" along x");
+    const height=i=>156-146*ratio(sample(current,y*nx+i));
+    const points=[];
+    for (let i=0;i<nx;i++) points.push((92+258*(i+0.5)/nx)+","+height(i));
+    el("curve").setAttribute("points",points.join(" "));
+    el("point").setAttribute("cx",92+258*px);
+    el("point").setAttribute("cy",height(x));
+}
+function draw() {
+    current=frames[Number(timeline.value)];
+    [lo,hi]=bounds();
+    unit=field.selectedOptions[0].textContent.split(" · ")[1] || "";
+    show("stamp","Step "+current.step+"  /  "+frames.at(-1).step+"   ·   "+fmt(current.time)+" s");
+    show("unit",unit);
+    show("scale",el("lock").checked?"All frames":"This frame");
+    show("low",fmt(lo)); show("high",fmt(hi));
+    show("top",fmt(hi)); show("bottom",fmt(lo));
+    el("bar").style.background=hi===lo?cssColor(colors[2]):gradient;
+    for (let j=0;j<ny;j++) for(let i=0;i<nx;i++){
+        const color=palette[Math.round(255*ratio(sample(current,j*nx+i)))];
+        const p=4*((ny-1-j)*nx+i);
+        image.data.set(color,p);
+        image.data[p+3]=255;
+    }
+    ctx.putImageData(image,0,0);
+    inspect();
+}
+function move(i,j) {
+    x=Math.min(nx-1,Math.max(0,i));
+    y=Math.min(ny-1,Math.max(0,j));
+    inspect();
+}
+plane.onpointermove=plane.onpointerdown=e=>{
+    const rect=plane.getBoundingClientRect();
+    move(Math.floor(nx*(e.clientX-rect.left)/rect.width),ny-1-Math.floor(ny*(e.clientY-rect.top)/rect.height));
+};
+plane.onkeydown=e=>{
+    const delta={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,1],ArrowDown:[0,-1]}[e.key];
+    if(delta){e.preventDefault();move(x+delta[0],y+delta[1]);}
+};
+function pause(){ clearInterval(timer);timer=null;show("play","Play"); }
+el("play").onclick=()=>{
+    if(timer){pause();return;}
+    if(timeline.value===timeline.max){timeline.value=0;draw();}
+    show("play","Pause");
+    timer=setInterval(()=>{
+        timeline.value=Number(timeline.value)+1;
+        draw();
+        if(timeline.value===timeline.max) pause();
+    },350);
+};
+timeline.oninput=()=>{pause();draw();};
+field.onchange=el("lock").onchange=draw;
+draw();
+</script>
+</html>

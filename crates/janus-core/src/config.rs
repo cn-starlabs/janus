@@ -1,8 +1,6 @@
 //! Case configuration: grid, boundary condition assignment, gas properties.
 //!
-//! M1 uses a hardcoded in-code `CaseConfig` (no file-based config parsing —
-//! that is out of scope per the milestone instructions); janus-cli builds
-//! one directly in Rust.
+//! The batch CLI and live FFI share the JSON setup in `janus_kinetic::case`.
 
 use crate::grid::Grid2D;
 use serde::{Deserialize, Serialize};

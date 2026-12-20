@@ -71,6 +71,10 @@ impl BoundaryCondition3D for DiffuseWall3D {
             let vn = vdotn(*v, normal);
             f_ghost[k] = if vn < 0.0 {
                 let diff = maxwellian_3d(rho_w, self.wall_velocity, self.temperature, r_gas, *v);
+                if self.accommodation == 1.0 {
+                    f_ghost[k] = diff;
+                    continue;
+                }
                 let vr = [
                     v[0] - 2.0 * vn * normal[0],
                     v[1] - 2.0 * vn * normal[1],
@@ -80,8 +84,7 @@ impl BoundaryCondition3D for DiffuseWall3D {
                 let spec = f_interior[idx];
                 self.accommodation * diff + (1.0 - self.accommodation) * spec
             } else {
-                f_ghost[k] = f_interior[k];
-                f_ghost[k]
+                f_interior[k]
             };
         }
     }

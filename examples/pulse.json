@@ -1,0 +1,18 @@
+{
+  "config": {
+    "grid": {"nx": 60, "ny": 40, "dx": 0.00002, "dy": 0.00002, "origin": [-0.0006, -0.0004]},
+    "bcs": {"west": "Periodic", "east": "Periodic", "south": "Periodic", "north": "Periodic"},
+    "gas": {
+      "r_gas": 208.13, "molar_mass": 0.039948, "vhs_omega": 0.81,
+      "mu_ref": 0.00002117, "t_ref": 273.15, "prandtl": 0.6666666666666666
+    }
+  },
+  "initial": {
+    "regions": [
+      {"shape": {"disk": {"center": [0.0, 0.0], "radius": 0.000125}}, "rho": 1.15}
+    ]
+  },
+  "velocity_grid": {"quadrature": "gauss_hermite", "n_per_dim": 8, "t_ref": 300.0},
+  "kernel": "dugks",
+  "time_scheme": {"scheme": "euler"}
+}

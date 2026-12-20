@@ -1,0 +1,20 @@
+{
+  "config": {
+    "grid": {"nx": 96, "ny": 6, "dx": 0.00001, "dy": 0.00001, "origin": [0.0, 0.0]},
+    "bcs": {"west": "Outlet", "east": "Outlet", "south": "Periodic", "north": "Periodic"},
+    "gas": {
+      "r_gas": 208.13, "molar_mass": 0.039948, "vhs_omega": 0.81,
+      "mu_ref": 0.00002117, "t_ref": 273.15, "prandtl": 0.6666666666666666
+    }
+  },
+  "initial": {
+    "rho": 0.125, "temperature": 240.0,
+    "regions": [
+      {"shape": {"rectangle": {"min": [0.0, 0.0], "max": [0.00048, 0.00006]}},
+       "rho": 1.0, "temperature": 300.0}
+    ]
+  },
+  "velocity_grid": {"quadrature": "gauss_hermite", "n_per_dim": 12, "t_ref": 300.0},
+  "kernel": "ugkwp",
+  "time_scheme": {"scheme": "rk2"}
+}

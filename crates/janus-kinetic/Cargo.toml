@@ -6,5 +6,6 @@ license.workspace = true
 
 [dependencies]
 janus-core = { path = "../janus-core" }
+serde = { workspace = true }
 # NOTE: no iced/wgpu/dtact dependency — janus-kinetic must never depend on
 # UI/viz crates (ENGINEERING_SPEC.md §3, hard rule).

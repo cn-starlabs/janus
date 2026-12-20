@@ -38,7 +38,6 @@
 
 use crate::block::{Block, BlockKind, PaddedAccumulator};
 use janus_core::grid::Grid2D;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 
 /// Double-buffered ghost/halo storage for one block edge: `current` is read
@@ -74,6 +73,20 @@ pub struct HaloSample {
     pub east: Vec<f64>,
     pub south: Vec<f64>,
     pub north: Vec<f64>,
+}
+
+impl HaloSample {
+    /// Extract edges of a row-major scalar state. Increasing j points north.
+    pub fn from_state(block: &Block, state: &[f64]) -> Self {
+        let w = block.i1 - block.i0;
+        assert_eq!(state.len(), block.ncells());
+        Self {
+            west: state.chunks_exact(w).map(|row| row[0]).collect(),
+            east: state.chunks_exact(w).map(|row| row[w - 1]).collect(),
+            south: state[..w].to_vec(),
+            north: state[state.len() - w..].to_vec(),
+        }
+    }
 }
 
 /// Per-block halo state: one double-buffered ghost array per edge
@@ -116,23 +129,16 @@ pub struct SchedRunner {
     /// Deflection threshold to apply on worker cores via
     /// `dtact::config::set_deflection_threshold` (see `configure_deflection`).
     pub deflection_threshold: u8,
-    /// Preallocated per-block cost-result slots (one `AtomicU64` per block),
-    /// reused every call to `step_all_blocks` — avoids the per-step heap
-    /// allocation (and, previously, `Box::leak`) that a naive per-call
-    /// allocation would require, per ENGINEERING_SPEC.md §8. Boxed once at
-    /// construction time so each slot has a stable address that can be
-    /// safely captured by reference in a spawned `'static` future.
-    result_slots: Vec<Box<AtomicU64>>,
 }
 
 impl SchedRunner {
     pub fn new(grid: Grid2D, blocks_x: usize, blocks_y: usize) -> Self {
+        // Avoid empty tiles and keep the row stride consistent on thin grids.
+        let blocks_x = blocks_x.min(grid.nx);
+        let blocks_y = blocks_y.min(grid.ny);
         let blocks = crate::block::partition_grid(&grid, blocks_x, blocks_y);
         let halos = blocks.iter().map(BlockHalo::for_block).collect();
         let accumulators = vec![PaddedAccumulator::new(); blocks.len()];
-        let result_slots = (0..blocks.len())
-            .map(|_| Box::new(AtomicU64::new(0)))
-            .collect();
         Self {
             grid,
             blocks,
@@ -142,7 +148,6 @@ impl SchedRunner {
             accumulators,
             particle_density_threshold: 1.0,
             deflection_threshold: 4,
-            result_slots,
         }
     }
 
@@ -156,31 +161,45 @@ impl SchedRunner {
         }
     }
 
+    /// Seed the first scalar stencil step from the initial block states.
+    /// Outer faces keep their zero ghost values.
+    pub fn initialize_halos(&mut self, states: &[Vec<f64>]) {
+        assert_eq!(states.len(), self.blocks.len());
+        let samples: Vec<_> = self
+            .blocks
+            .iter()
+            .zip(states)
+            .map(|(block, state)| HaloSample::from_state(block, state))
+            .collect();
+        self.publish_halo_samples(&samples);
+        self.swap_halo_buffers();
+    }
+
     /// Publish one halo sample per block into the neighboring blocks' halo
     /// buffers for the next step. The samples are written into each halo's
     /// `next` buffer and are promoted to `current` by `swap_halo_buffers`.
     pub fn publish_halo_samples(&mut self, samples: &[HaloSample]) {
         assert_eq!(samples.len(), self.blocks.len());
-        for (bi, _block) in self.blocks.iter().enumerate() {
+        for (bi, sample) in samples.iter().enumerate() {
             let row = bi / self.blocks_x;
             let col = bi % self.blocks_x;
-            let sample = &samples[bi];
-
             if col > 0 {
-                let west_idx = row * self.blocks_x + (col - 1);
-                self.halos[west_idx].east.next = sample.west.clone();
+                self.halos[bi - 1].east.next.clone_from(&sample.west);
             }
             if col + 1 < self.blocks_x {
-                let east_idx = row * self.blocks_x + (col + 1);
-                self.halos[east_idx].west.next = sample.east.clone();
+                self.halos[bi + 1].west.next.clone_from(&sample.east);
             }
             if row > 0 {
-                let north_idx = (row - 1) * self.blocks_x + col;
-                self.halos[north_idx].south.next = sample.north.clone();
+                self.halos[bi - self.blocks_x]
+                    .north
+                    .next
+                    .clone_from(&sample.south);
             }
             if row + 1 < self.blocks_y {
-                let south_idx = (row + 1) * self.blocks_x + col;
-                self.halos[south_idx].north.next = sample.south.clone();
+                self.halos[bi + self.blocks_x]
+                    .south
+                    .next
+                    .clone_from(&sample.north);
             }
         }
     }
@@ -209,7 +228,7 @@ impl SchedRunner {
             .chain(halo.north.current.iter())
             .sum();
         let halo_contrib = halo_sum.round().abs() as u64;
-        base_cost + halo_contrib
+        base_cost.saturating_add(halo_contrib)
     }
 
     /// Apply a simple halo-aware stencil update to a block-local state array.
@@ -252,25 +271,14 @@ impl SchedRunner {
                 } else {
                     halo.north.current.get(i).copied().unwrap_or_default()
                 };
-                let next_value = current + 0.25 * (west_val + east_val + south_val + north_val - 4.0 * current);
+                let next_value =
+                    current + 0.25 * (west_val + east_val + south_val + north_val - 4.0 * current);
                 updated.push(next_value);
             }
         }
 
-        let west_sample = (0..height).map(|j| updated[j * width]).collect();
-        let east_sample = (0..height).map(|j| updated[j * width + width - 1]).collect();
-        let south_sample = (0..width).map(|i| updated[i]).collect();
-        let north_sample = (0..width).map(|i| updated[(height - 1) * width + i]).collect();
-
-        (
-            updated,
-            HaloSample {
-                west: west_sample,
-                east: east_sample,
-                south: south_sample,
-                north: north_sample,
-            },
-        )
+        let sample = HaloSample::from_state(block, &updated);
+        (updated, sample)
     }
 
     /// Advance every block one step, each on its own dtact fiber, using
@@ -310,71 +318,39 @@ impl SchedRunner {
         for bi in 0..self.blocks.len() {
             let block = self.blocks[bi];
             let kind = block.classify(self.particle_density_threshold);
-            let block_copy = block;
-            let halo_copy = self.halos[bi].clone();
-            self.result_slots[bi].store(0, Ordering::Relaxed);
-            // SAFETY: `counter` is a raw pointer to the `AtomicU64` owned by
-            // `self.result_slots[bi]`'s `Box` (a stable heap allocation that
-            // outlives this whole function call — `self` is not dropped or
-            // moved while any spawned fiber below might still be running,
-            // since we unconditionally `dtact_await` every handle before
-            // this function returns). We reborrow it as `&'static AtomicU64`
-            // only for the duration of the spawned future, which is
-            // guaranteed to finish (and stop touching the pointer) before
-            // the join loop below completes and this function returns —
-            // satisfying the aliasing/lifetime contract despite the
-            // `'static` cast, which is otherwise unchecked by the compiler.
-            let counter: &'static AtomicU64 =
-                unsafe { &*(self.result_slots[bi].as_ref() as *const AtomicU64) };
+            // Transfer ownership of the halo to the worker and return it
+            // alongside telemetry. No borrowed pointers outlive this scope.
+            let halo = std::mem::take(&mut self.halos[bi]);
             let tx = tx.clone();
-            let handle = match kind {
-                BlockKind::WaveDominated => dtact::spawn_with()
-                    .kind(dtact::WorkloadKind::Compute)
+            let builder = dtact::spawn_with().kind(dtact::WorkloadKind::Compute);
+            let builder = match kind {
+                BlockKind::WaveDominated => builder
                     .affinity(dtact::Affinity::SameCCX)
                     .priority(dtact::Priority::Normal)
-                    .name("janus-sched-wave-block")
-                    .spawn(async move {
-                        let (cost, sample) =
-                            step_fn(&block_copy, BlockKind::WaveDominated, &halo_copy);
-                        let adjusted_cost = SchedRunner::halo_adjusted_cost(cost, &halo_copy);
-                        counter.store(adjusted_cost, Ordering::Release);
-                        let _ = tx.send((bi, sample));
-                    }),
-                BlockKind::ParticleDominated => dtact::spawn_with()
-                    .kind(dtact::WorkloadKind::Compute)
+                    .name("janus-sched-wave-block"),
+                BlockKind::ParticleDominated => builder
                     .affinity(dtact::Affinity::SameNUMA)
                     .priority(dtact::Priority::High)
-                    .name("janus-sched-particle-block")
-                    .spawn(async move {
-                        let (cost, sample) =
-                            step_fn(&block_copy, BlockKind::ParticleDominated, &halo_copy);
-                        let adjusted_cost = SchedRunner::halo_adjusted_cost(cost, &halo_copy);
-                        counter.store(adjusted_cost, Ordering::Release);
-                        let _ = tx.send((bi, sample));
-                    }),
+                    .name("janus-sched-particle-block"),
             };
-            handles.push((bi, handle));
+            handles.push(builder.spawn(async move {
+                let (cost, sample) = step_fn(&block, kind, &halo);
+                let cost = SchedRunner::halo_adjusted_cost(cost, &halo);
+                let _ = tx.send((bi, cost, sample, halo));
+            }));
         }
-
-        // Join: dtact's `dtact_await`/`DtactWaitExt::wait` blocks the
-        // calling (host) thread/fiber until the target fiber finishes. We
-        // use the raw FFI join (`dtact::dtact_await`) since we only have a
-        // `dtact_handle_t`, not a typed `Future` to `.wait()` on here.
-        for (bi, handle) in handles {
-            // `dtact_await` is a safe `extern "C" fn` (not `unsafe fn`); no
-            // `unsafe` block needed to call it. Contract: `handle` must
-            // have been returned by a spawn call not yet joined — true
-            // here since each handle is joined exactly once, right after
-            // being produced, in this same loop.
+        drop(tx);
+        for handle in handles {
             dtact::dtact_await(handle);
-            let cost = self.result_slots[bi].load(Ordering::Acquire);
-            self.blocks[bi].last_particle_count = cost;
-            self.accumulators[bi].particle_count = cost;
         }
 
         let mut samples = vec![HaloSample::default(); n];
-        for (bi, sample) in rx.into_iter().take(n) {
+        for _ in 0..n {
+            let (bi, cost, sample, halo) = rx.recv().expect("block task ended without a result");
+            self.blocks[bi].last_particle_count = cost;
+            self.accumulators[bi].particle_count = cost;
             samples[bi] = sample;
+            self.halos[bi] = halo;
         }
         self.publish_halo_samples(&samples);
 
@@ -430,8 +406,8 @@ mod tests {
             HaloSample {
                 west: vec![],
                 east: vec![],
-                south: vec![],
-                north: vec![5.0, 6.0],
+                south: vec![5.0, 6.0],
+                north: vec![],
             },
             HaloSample {
                 west: vec![],
@@ -444,14 +420,12 @@ mod tests {
         runner.publish_halo_samples(&samples);
 
         assert_eq!(runner.halos[1].west.next, vec![1.0, 2.0]);
-        assert_eq!(runner.halos[0].south.next, vec![5.0, 6.0]);
+        assert_eq!(runner.halos[0].north.next, vec![5.0, 6.0]);
         assert_eq!(runner.halos[0].east.next, vec![3.0, 4.0]);
     }
 
     #[test]
     fn halo_adjusted_cost_includes_neighbor_values() {
-        let grid = Grid2D::new(8, 8, 1.0, 1.0, [0.0, 0.0]);
-        let runner = SchedRunner::new(grid, 2, 2);
         let halo = BlockHalo {
             west: HaloBuffer::zeros(2),
             east: HaloBuffer::zeros(2),
@@ -548,7 +522,7 @@ mod tests {
         runner.swap_halo_buffers();
 
         let halo = &runner.halos[1];
-        let cost = SchedRunner::halo_adjusted_cost(3, halo);
+        let (cost, _) = step_fn(&runner.blocks[1], BlockKind::WaveDominated, halo);
         assert_eq!(cost, 7);
     }
 
@@ -574,7 +548,12 @@ mod tests {
 
     #[test]
     fn test_multiblock_vs_single_domain_conservation() {
-        let grid = Grid2D::new(8, 8, 1.0, 1.0, [0.0, 0.0]);
+        for (nx, ny, bx, by) in [(8, 8, 2, 2), (11, 7, 3, 2), (1, 5, 4, 3), (6, 1, 2, 3)] {
+            compare_partitions(Grid2D::new(nx, ny, 1., 1., [0.; 2]), bx, by);
+        }
+    }
+
+    fn compare_partitions(grid: Grid2D, bx: usize, by: usize) {
         let nx = grid.nx;
         let ny = grid.ny;
 
@@ -586,24 +565,14 @@ mod tests {
             }
         }
 
-        // Create the multi-block runner.
-        let mut runner = SchedRunner::new(grid, 2, 2);
+        let mut runner = SchedRunner::new(grid, bx, by);
 
-        // Partition global state into blocks.
-        let mut block_states = vec![Vec::new(); runner.blocks.len()];
-        for (bi, block) in runner.blocks.iter().enumerate() {
-            let width = block.i1 - block.i0;
-            let height = block.j1 - block.j0;
-            let mut bstate = vec![0.0; width * height];
-            for bj in 0..height {
-                for bi_loc in 0..width {
-                    let gx = block.i0 + bi_loc;
-                    let gy = block.j0 + bj;
-                    bstate[bj * width + bi_loc] = global_state[gy * nx + gx];
-                }
-            }
-            block_states[bi] = bstate;
-        }
+        let mut block_states: Vec<Vec<f64>> = runner
+            .blocks
+            .iter()
+            .map(|block| block.cell_indices(&grid).map(|i| global_state[i]).collect())
+            .collect();
+        runner.initialize_halos(&block_states);
 
         // Run 10 steps.
         for _step in 0..10 {
@@ -614,10 +583,23 @@ mod tests {
                     let g_idx = gy * nx + gx;
                     let current = global_state[g_idx];
                     let west_val = if gx > 0 { global_state[g_idx - 1] } else { 0.0 };
-                    let east_val = if gx + 1 < nx { global_state[g_idx + 1] } else { 0.0 };
-                    let south_val = if gy > 0 { global_state[g_idx - nx] } else { 0.0 };
-                    let north_val = if gy + 1 < ny { global_state[g_idx + nx] } else { 0.0 };
-                    next_global[g_idx] = current + 0.25 * (west_val + east_val + south_val + north_val - 4.0 * current);
+                    let east_val = if gx + 1 < nx {
+                        global_state[g_idx + 1]
+                    } else {
+                        0.0
+                    };
+                    let south_val = if gy > 0 {
+                        global_state[g_idx - nx]
+                    } else {
+                        0.0
+                    };
+                    let north_val = if gy + 1 < ny {
+                        global_state[g_idx + nx]
+                    } else {
+                        0.0
+                    };
+                    next_global[g_idx] = current
+                        + 0.25 * (west_val + east_val + south_val + north_val - 4.0 * current);
                 }
             }
             global_state = next_global;
@@ -626,11 +608,8 @@ mod tests {
             let mut next_block_states = vec![Vec::new(); runner.blocks.len()];
             let mut samples = vec![HaloSample::default(); runner.blocks.len()];
             for (bi, block) in runner.blocks.iter().enumerate() {
-                let (updated, sample) = runner.halo_aware_block_update(
-                    block,
-                    &runner.halos[bi],
-                    &block_states[bi],
-                );
+                let (updated, sample) =
+                    runner.halo_aware_block_update(block, &runner.halos[bi], &block_states[bi]);
                 next_block_states[bi] = updated;
                 samples[bi] = sample;
             }
@@ -657,7 +636,12 @@ mod tests {
         // Compare values.
         for idx in 0..(nx * ny) {
             let diff = (reconstructed_state[idx] - global_state[idx]).abs();
-            assert!(diff < 1e-12, "Mismatch at global index {idx}: reconstructed={}, global={}", reconstructed_state[idx], global_state[idx]);
+            assert!(
+                diff < 1e-12,
+                "Mismatch at global index {idx}: reconstructed={}, global={}",
+                reconstructed_state[idx],
+                global_state[idx]
+            );
         }
     }
 }

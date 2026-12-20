@@ -33,6 +33,7 @@
 
 pub mod bc;
 pub mod bc3d;
+pub mod case;
 pub mod collision;
 pub mod collision3d;
 pub mod coupled;
@@ -44,6 +45,7 @@ pub mod maxwellian;
 pub mod maxwellian3d;
 pub mod particles;
 pub mod particles3d;
+mod rk;
 pub mod solver;
 pub mod solver3d;
 pub mod spectral_collision;

@@ -34,6 +34,7 @@
 use crate::block3d::{Block3D, BlockKind3D, PaddedAccumulator3D};
 use janus_core::grid3d::Grid3D;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// Double-buffered ghost/halo storage for one block face: `current` is read
 /// by neighbors this step, `next` is written this step and becomes
@@ -107,13 +108,9 @@ pub struct SchedRunner3D {
     /// Deflection threshold to apply on worker cores via
     /// `dtact::config::set_deflection_threshold` (see `configure_deflection`).
     pub deflection_threshold: u8,
-    /// Preallocated per-block cost-result slots (one `AtomicU64` per block),
-    /// reused every call to `step_all_blocks` — avoids the per-step heap
-    /// allocation a naive per-call allocation would require, per
-    /// ENGINEERING_SPEC.md §8. Boxed once at construction time so each slot
-    /// has a stable address that can be safely captured by reference in a
-    /// spawned `'static` future (same pattern as `runner::SchedRunner`).
-    result_slots: Vec<Box<AtomicU64>>,
+    /// Workers share ownership so the allocation outlives every task,
+    /// even if the host unwinds before joining the remaining handles.
+    result_slots: Arc<[AtomicU64]>,
 }
 
 impl SchedRunner3D {
@@ -121,9 +118,7 @@ impl SchedRunner3D {
         let blocks = crate::block3d::partition_grid_3d(&grid, blocks_x, blocks_y, blocks_z);
         let halos = blocks.iter().map(BlockHalo3D::for_block).collect();
         let accumulators = vec![PaddedAccumulator3D::new(); blocks.len()];
-        let result_slots = (0..blocks.len())
-            .map(|_| Box::new(AtomicU64::new(0)))
-            .collect();
+        let result_slots = (0..blocks.len()).map(|_| AtomicU64::new(0)).collect();
         Self {
             grid,
             blocks,
@@ -165,13 +160,64 @@ impl SchedRunner3D {
                 for i in 0..width {
                     let idx = (k * height + j) * width + i;
                     let current = state[idx];
-                    let west_val = if i > 0 { state[idx - 1] } else { halo.west.current.get(k * height + j).copied().unwrap_or_default() };
-                    let east_val = if i + 1 < width { state[idx + 1] } else { halo.east.current.get(k * height + j).copied().unwrap_or_default() };
-                    let south_val = if j > 0 { state[idx - width] } else { halo.south.current.get(k * width + i).copied().unwrap_or_default() };
-                    let north_val = if j + 1 < height { state[idx + width] } else { halo.north.current.get(k * width + i).copied().unwrap_or_default() };
-                    let down_val = if k > 0 { state[idx - width * height] } else { halo.down.current.get(j * width + i).copied().unwrap_or_default() };
-                    let up_val = if k + 1 < depth { state[idx + width * height] } else { halo.up.current.get(j * width + i).copied().unwrap_or_default() };
-                    let next_value = current + 0.125 * (west_val + east_val + south_val + north_val + down_val + up_val - 6.0 * current);
+                    let west_val = if i > 0 {
+                        state[idx - 1]
+                    } else {
+                        halo.west
+                            .current
+                            .get(k * height + j)
+                            .copied()
+                            .unwrap_or_default()
+                    };
+                    let east_val = if i + 1 < width {
+                        state[idx + 1]
+                    } else {
+                        halo.east
+                            .current
+                            .get(k * height + j)
+                            .copied()
+                            .unwrap_or_default()
+                    };
+                    let south_val = if j > 0 {
+                        state[idx - width]
+                    } else {
+                        halo.south
+                            .current
+                            .get(k * width + i)
+                            .copied()
+                            .unwrap_or_default()
+                    };
+                    let north_val = if j + 1 < height {
+                        state[idx + width]
+                    } else {
+                        halo.north
+                            .current
+                            .get(k * width + i)
+                            .copied()
+                            .unwrap_or_default()
+                    };
+                    let down_val = if k > 0 {
+                        state[idx - width * height]
+                    } else {
+                        halo.down
+                            .current
+                            .get(j * width + i)
+                            .copied()
+                            .unwrap_or_default()
+                    };
+                    let up_val = if k + 1 < depth {
+                        state[idx + width * height]
+                    } else {
+                        halo.up
+                            .current
+                            .get(j * width + i)
+                            .copied()
+                            .unwrap_or_default()
+                    };
+                    let next_value = current
+                        + 0.125
+                            * (west_val + east_val + south_val + north_val + down_val + up_val
+                                - 6.0 * current);
                     updated.push(next_value);
                 }
             }
@@ -210,8 +256,7 @@ impl SchedRunner3D {
             let kind = block.classify(self.particle_density_threshold);
             let block_copy = *block;
             self.result_slots[bi].store(0, Ordering::Relaxed);
-            let counter: &'static AtomicU64 =
-                unsafe { &*(self.result_slots[bi].as_ref() as *const AtomicU64) };
+            let slots = Arc::clone(&self.result_slots);
             let handle = match kind {
                 BlockKind3D::WaveDominated => dtact::spawn_with()
                     .kind(dtact::WorkloadKind::Compute)
@@ -220,7 +265,7 @@ impl SchedRunner3D {
                     .name("janus-sched-wave-block-3d")
                     .spawn(async move {
                         let cost = step_fn(&block_copy, BlockKind3D::WaveDominated);
-                        counter.store(cost, Ordering::Release);
+                        slots[bi].store(cost, Ordering::Release);
                     }),
                 BlockKind3D::ParticleDominated => dtact::spawn_with()
                     .kind(dtact::WorkloadKind::Compute)
@@ -229,7 +274,7 @@ impl SchedRunner3D {
                     .name("janus-sched-particle-block-3d")
                     .spawn(async move {
                         let cost = step_fn(&block_copy, BlockKind3D::ParticleDominated);
-                        counter.store(cost, Ordering::Release);
+                        slots[bi].store(cost, Ordering::Release);
                     }),
             };
             handles.push((bi, handle));
@@ -263,8 +308,7 @@ impl SchedRunner3D {
     }
 
     /// Retrieve the telemetry cost results stored by the fibers during the last
-    /// call to `step_all_blocks`. Identical contract to
-    /// `runner::SchedRunner::collect_block_costs`.
+    /// call to `step_all_blocks`.
     pub fn collect_block_costs(&self) -> Vec<u64> {
         self.result_slots
             .iter()

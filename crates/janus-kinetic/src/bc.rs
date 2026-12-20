@@ -39,7 +39,7 @@ pub trait BoundaryCondition {
     /// Maxwellian / mirror / copy logic), then build a *matching* `h` ghost
     /// per BC kind by re-deriving it from the same ghost `g` values assuming
     /// they are locally Maxwellian (the standard assumption at diffuse
-    /// walls/inlets: `h_ghost = (K/2)*R*T_ghost*g_ghost`) or by applying the
+    /// walls/inlets: `h_ghost = K*R*T_ghost*g_ghost`) or by applying the
     /// identical mirror/copy operation used for `g` (specular/outlet/
     /// symmetry — those are velocity-remapping operations, not new
     /// equilibria, so copying the same remap to `h` is exact).
@@ -83,8 +83,9 @@ pub struct DiffuseWall {
     pub accommodation: f64,
 }
 
-impl BoundaryCondition for DiffuseWall {
-    fn apply(
+impl DiffuseWall {
+    #[allow(clippy::too_many_arguments)]
+    fn fill(
         &self,
         f_interior: &[f64],
         vgrid: &[[f64; 2]],
@@ -92,6 +93,7 @@ impl BoundaryCondition for DiffuseWall {
         normal: [f64; 2],
         r_gas: f64,
         f_ghost: &mut [f64],
+        mut reduced: Option<(&[f64], &mut [f64], f64)>,
     ) {
         // Outward flux from interior cell (v.n > 0 means leaving the domain
         // across this face, i.e. moving toward/through the wall).
@@ -116,18 +118,46 @@ impl BoundaryCondition for DiffuseWall {
 
         for (k, v) in vgrid.iter().enumerate() {
             let vn = vdotn(*v, normal);
-            f_ghost[k] = if vn < 0.0 {
-                let diff = maxwellian_2d(rho_w, self.wall_velocity, self.temperature, r_gas, *v);
+            if vn >= 0.0 {
+                f_ghost[k] = f_interior[k];
+                if let Some((h, ghost, _)) = &mut reduced {
+                    ghost[k] = h[k];
+                }
+                continue;
+            }
+            // Searching every node for a reflection is quadratic in the
+            // velocity count. Fully accommodating walls have no such term.
+            let alpha = self.accommodation;
+            let reflected = (alpha != 1.0).then(|| {
                 let vr = [v[0] - 2.0 * vn * normal[0], v[1] - 2.0 * vn * normal[1]];
-                let idx = nearest_velocity_index(vgrid, vr);
-                let spec = f_interior[idx];
-                self.accommodation * diff + (1.0 - self.accommodation) * spec
-            } else {
-                // Outgoing directions: ghost mirrors interior (won't be used
-                // by upwind reconstruction, but kept consistent/nonzero).
-                f_interior[k]
+                nearest_velocity_index(vgrid, vr)
+            });
+            let blend = |diff: f64, interior: &[f64]| match reflected {
+                Some(i) => alpha * diff + (1.0 - alpha) * interior[i],
+                None => diff,
             };
+            let diff = maxwellian_2d(rho_w, self.wall_velocity, self.temperature, r_gas, *v);
+            f_ghost[k] = blend(diff, f_interior);
+            if let Some((h, ghost, dof)) = &mut reduced {
+                let (_, unit_h) =
+                    gh_equilibrium(1.0, self.wall_velocity, self.temperature, r_gas, *v);
+                ghost[k] = blend(*dof * rho_w * unit_h, h);
+            }
         }
+    }
+}
+
+impl BoundaryCondition for DiffuseWall {
+    fn apply(
+        &self,
+        f_interior: &[f64],
+        vgrid: &[[f64; 2]],
+        vw: &[f64],
+        normal: [f64; 2],
+        r_gas: f64,
+        f_ghost: &mut [f64],
+    ) {
+        self.fill(f_interior, vgrid, vw, normal, r_gas, f_ghost, None);
     }
 
     fn apply_gh(
@@ -141,39 +171,15 @@ impl BoundaryCondition for DiffuseWall {
         g_ghost: &mut [f64],
         h_ghost: &mut [f64],
     ) {
-        self.apply(g_interior, vgrid, vw, normal, r_gas, g_ghost);
-
-        let mut outflux = 0.0;
-        let mut influx_unit = 0.0;
-        for (k, v) in vgrid.iter().enumerate() {
-            let vn = vdotn(*v, normal);
-            if vn > 0.0 {
-                outflux += vw[k] * g_interior[k] * vn;
-            } else if vn < 0.0 {
-                let m_unit = maxwellian_2d(1.0, self.wall_velocity, self.temperature, r_gas, *v);
-                influx_unit += vw[k] * m_unit * vn;
-            }
-        }
-        let rho_w = if influx_unit.abs() > 1e-300 {
-            outflux / (-influx_unit)
-        } else {
-            0.0
-        };
-
-        for (k, v) in vgrid.iter().enumerate() {
-            let vn = vdotn(*v, normal);
-            if vn < 0.0 {
-                let (_, h_eq) =
-                    gh_equilibrium(1.0, self.wall_velocity, self.temperature, r_gas, *v);
-                let diff_h = rho_w * h_eq;
-                let vr = [v[0] - 2.0 * vn * normal[0], v[1] - 2.0 * vn * normal[1]];
-                let idx = nearest_velocity_index(vgrid, vr);
-                let spec_h = h_interior[idx];
-                h_ghost[k] = self.accommodation * diff_h + (1.0 - self.accommodation) * spec_h;
-            } else {
-                h_ghost[k] = h_interior[k];
-            }
-        }
+        self.fill(
+            g_interior,
+            vgrid,
+            vw,
+            normal,
+            r_gas,
+            g_ghost,
+            Some((h_interior, h_ghost, 1.0)),
+        );
     }
 }
 
@@ -483,6 +489,24 @@ impl BoundaryConditionKernel {
         g_ghost: &mut [f64],
         h_ghost: &mut [f64],
     ) {
+        self.apply_gh_with_k(
+            g_interior, h_interior, vgrid, vw, normal, r_gas, g_ghost, h_ghost, 1.0,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_gh_with_k(
+        &self,
+        g_interior: &[f64],
+        h_interior: &[f64],
+        vgrid: &[[f64; 2]],
+        vw: &[f64],
+        normal: [f64; 2],
+        r_gas: f64,
+        g_ghost: &mut [f64],
+        h_ghost: &mut [f64],
+        k_total: f64,
+    ) {
         match *self {
             Self::DiffuseWall {
                 temperature,
@@ -493,8 +517,14 @@ impl BoundaryConditionKernel {
                 wall_velocity,
                 accommodation,
             }
-            .apply_gh(
-                g_interior, h_interior, vgrid, vw, normal, r_gas, g_ghost, h_ghost,
+            .fill(
+                g_interior,
+                vgrid,
+                vw,
+                normal,
+                r_gas,
+                g_ghost,
+                Some((h_interior, h_ghost, k_total)),
             ),
             Self::SpecularWall => SpecularWall.apply_gh(
                 g_interior, h_interior, vgrid, vw, normal, r_gas, g_ghost, h_ghost,
@@ -530,6 +560,17 @@ impl BoundaryConditionKernel {
             Self::Periodic => Outlet.apply_gh(
                 g_interior, h_interior, vgrid, vw, normal, r_gas, g_ghost, h_ghost,
             ),
+        }
+        // Inlets generate a fresh thermal distribution at every node.
+        if k_total != 1.0
+            && matches!(
+                self,
+                Self::VelocityInlet { .. } | Self::PressureInlet { .. }
+            )
+        {
+            for h in h_ghost {
+                *h *= k_total;
+            }
         }
     }
 }

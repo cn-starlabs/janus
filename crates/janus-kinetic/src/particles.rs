@@ -80,6 +80,23 @@ impl Rng {
     }
 }
 
+/// Constant-time wrap even when a particle crosses many domain lengths.
+/// Avoid perturbing an in-bounds coordinate on a crossing in another axis.
+#[inline]
+pub(crate) fn wrap_periodic(x: f64, origin: f64, length: f64) -> f64 {
+    let end = origin + length;
+    if (origin..end).contains(&x) {
+        return x;
+    }
+    let wrapped = origin + (x - origin).rem_euclid(length);
+    // Floating point rounding can return the excluded upper endpoint.
+    if wrapped >= end {
+        origin
+    } else {
+        wrapped
+    }
+}
+
 /// Struct-of-Arrays particle storage (ENGINEERING_SPEC.md §5). Only
 /// populated in rarefied (`kn_loc` above threshold) cells. All buffers are
 /// preallocated with spare capacity and reused across steps — the hot free-
@@ -224,13 +241,9 @@ impl Particles {
             let y = cell_center[1] + (rng.uniform() * 2.0 - 1.0) * half_extent[1];
             let vx = u[0] + std_dev * rng.normal();
             let vy = u[1] + std_dev * rng.normal();
-            // zeta ~ N(0, R*T) represents the reduced third velocity
-            // component (K=1 reduced DOF) plus, for a polyatomic gas, its
-            // internal rotational/vibrational energy — see this method's
-            // doc comment. The per-sample draw shape is unaffected by
-            // `dof_total`; only the exact-moment rescale below (which
-            // targets `dof_total`) differs from the monatomic case.
-            let zeta = std_dev * rng.normal();
+            // The reduced carrier represents the thermal energy of
+            // all degrees of freedom outside the velocity plane.
+            let zeta = (dof_total - 2.0).sqrt() * std_dev * rng.normal();
             self.pos.push([x, y]);
             self.vel.push([vx, vy]);
             self.zeta.push(zeta);
@@ -407,6 +420,14 @@ impl Particles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn periodic_wrap_handles_offset_and_multiple_lengths() {
+        assert_eq!(wrap_periodic(-12.25, -2., 2.), -0.25);
+        assert_eq!(wrap_periodic(0., -2., 2.), -2.);
+        assert_eq!(wrap_periodic(1e30, 0., 1.), 0.);
+        assert_eq!(wrap_periodic(-0.2, -2., 2.), -0.2);
+    }
 
     #[test]
     fn sampled_moments_match_target_exactly() {

@@ -40,6 +40,8 @@ pub struct UgkwpSolver3D {
     rng: Rng,
     p_free_scratch: Vec<f64>,
     tau_scratch: Vec<f64>,
+    deposits: Vec<[f64; 5]>,
+    collision_indices: Vec<usize>,
 }
 
 impl UgkwpSolver3D {
@@ -48,7 +50,9 @@ impl UgkwpSolver3D {
         let ncells = config.grid.ncells();
         Self {
             wave,
-            particles: Particles3D::with_capacity(ncells * PARTICLES_PER_CELL),
+            particles: Particles3D::default(),
+            deposits: Vec::new(),
+            collision_indices: Vec::new(),
             kn_threshold: DEFAULT_KN_THRESHOLD,
             kernel: FluxKernel3D::Ugkwp,
             rng: Rng::new(seed),
@@ -160,58 +164,49 @@ impl UgkwpSolver3D {
     /// split/deposit-then-resplit, free transport + BC dispatch + collision,
     /// final deposit), generalized to 3 spatial dims and 6 domain faces.
     pub fn step(&mut self, dt: f64, config_bcs: &BoundaryAssignment3D) {
+        self.wave.step_scheme(dt, config_bcs);
+        self.refresh_kn();
         if self.kernel == FluxKernel3D::Dugks {
-            self.wave.step(dt, config_bcs);
-            self.refresh_kn();
             return;
         }
-
-        self.wave.step(dt, config_bcs);
-        self.refresh_kn();
 
         let grid = self.wave.grid;
         let ncells = grid.ncells();
         let vol = grid.dx * grid.dy * grid.dz;
         let r_gas = self.wave.gas_r;
 
-        // Recombine particles into the wave DISTRIBUTION f (not the macro
-        // field, which update_moments recomputes from f and would discard —
-        // see the 2D `coupled.rs` recombine note; this is the fix for the
-        // free-molecular mass blow-up). Proportional per-cell scaling: exact in
-        // mass, exact in all moments when particle and wave share (u,T).
-        {
+        // A wave-only step already has current moments.
+        if !self.particles.is_empty() {
             let nv = self.wave.dist.nv;
             // Per-cell particle EXTENSIVE moments (mass, 3 momenta, energy);
             // rebuild each recombined cell as a conservatively-corrected
             // equilibrium at the true recombined moments (exact in mass,
             // momentum, energy — proportional scaling would err in momentum/
             // energy once particles drift from the wave's (u,T)).
-            let mut pmass = vec![0.0f64; ncells];
-            let mut pmx = vec![0.0f64; ncells];
-            let mut pmy = vec![0.0f64; ncells];
-            let mut pmz = vec![0.0f64; ncells];
-            let mut pe = vec![0.0f64; ncells];
+            self.deposits.resize(ncells, [0.0; 5]);
+            self.deposits.fill([0.0; 5]);
             for pi in 0..self.particles.len() {
                 let cc = self.particles.cell[pi] as usize;
                 if cc < ncells {
                     let w = self.particles.weight[pi];
                     let vv = self.particles.vel[pi];
-                    pmass[cc] += w;
-                    pmx[cc] += w * vv[0];
-                    pmy[cc] += w * vv[1];
-                    pmz[cc] += w * vv[2];
-                    pe[cc] += w * 0.5 * (vv[0] * vv[0] + vv[1] * vv[1] + vv[2] * vv[2]);
+                    self.deposits[cc][0] += w;
+                    self.deposits[cc][1] += w * vv[0];
+                    self.deposits[cc][2] += w * vv[1];
+                    self.deposits[cc][3] += w * vv[2];
+                    self.deposits[cc][4] +=
+                        w * 0.5 * (vv[0] * vv[0] + vv[1] * vv[1] + vv[2] * vv[2]);
                 }
             }
             for c in 0..ncells {
-                if pmass[c] <= 0.0 {
+                if self.deposits[c][0] <= 0.0 {
                     continue;
                 }
-                let m = self.wave.fields.rho[c] * vol + pmass[c];
-                let mx = self.wave.fields.mom[0][c] * vol + pmx[c];
-                let my = self.wave.fields.mom[1][c] * vol + pmy[c];
-                let mz = self.wave.fields.mom[2][c] * vol + pmz[c];
-                let e = self.wave.fields.energy[c] * vol + pe[c];
+                let m = self.wave.fields.rho[c] * vol + self.deposits[c][0];
+                let mx = self.wave.fields.mom[0][c] * vol + self.deposits[c][1];
+                let my = self.wave.fields.mom[1][c] * vol + self.deposits[c][2];
+                let mz = self.wave.fields.mom[2][c] * vol + self.deposits[c][3];
+                let e = self.wave.fields.energy[c] * vol + self.deposits[c][4];
                 if m <= 0.0 {
                     continue;
                 }
@@ -305,6 +300,9 @@ impl UgkwpSolver3D {
                 }
             }
         }
+        if self.particles.is_empty() {
+            return;
+        }
         // Refresh macro fields from the split-scaled distribution so totals()
         // and the next wave.step see the correct wave fraction.
         self.wave.update_moments();
@@ -342,12 +340,7 @@ impl UgkwpSolver3D {
         let on_boundary = |p: &mut [f64; 3], v: &mut [f64; 3], rng: &mut Rng| {
             // x
             if west_periodic && east_periodic {
-                while p[0] < ox {
-                    p[0] += lx;
-                }
-                while p[0] >= ox + lx {
-                    p[0] -= lx;
-                }
+                p[0] = crate::particles::wrap_periodic(p[0], ox, lx);
             } else if p[0] < ox {
                 if is_absorbing(&config_bcs.west) {
                     return false;
@@ -355,7 +348,7 @@ impl UgkwpSolver3D {
                 if let BoundaryKind3D::DiffuseWall {
                     temperature,
                     wall_velocity,
-                    ..
+                    accommodation,
                 } = config_bcs.west
                 {
                     sample_wall_reemission(
@@ -364,6 +357,7 @@ impl UgkwpSolver3D {
                         wall_velocity,
                         temperature,
                         r_gas,
+                        accommodation,
                         v,
                     );
                 } else {
@@ -377,7 +371,7 @@ impl UgkwpSolver3D {
                 if let BoundaryKind3D::DiffuseWall {
                     temperature,
                     wall_velocity,
-                    ..
+                    accommodation,
                 } = config_bcs.east
                 {
                     sample_wall_reemission(
@@ -386,6 +380,7 @@ impl UgkwpSolver3D {
                         wall_velocity,
                         temperature,
                         r_gas,
+                        accommodation,
                         v,
                     );
                 } else {
@@ -395,12 +390,7 @@ impl UgkwpSolver3D {
             }
             // y
             if south_periodic && north_periodic {
-                while p[1] < oy {
-                    p[1] += ly;
-                }
-                while p[1] >= oy + ly {
-                    p[1] -= ly;
-                }
+                p[1] = crate::particles::wrap_periodic(p[1], oy, ly);
             } else if p[1] < oy {
                 if is_absorbing(&config_bcs.south) {
                     return false;
@@ -408,7 +398,7 @@ impl UgkwpSolver3D {
                 if let BoundaryKind3D::DiffuseWall {
                     temperature,
                     wall_velocity,
-                    ..
+                    accommodation,
                 } = config_bcs.south
                 {
                     sample_wall_reemission(
@@ -417,6 +407,7 @@ impl UgkwpSolver3D {
                         wall_velocity,
                         temperature,
                         r_gas,
+                        accommodation,
                         v,
                     );
                 } else {
@@ -430,7 +421,7 @@ impl UgkwpSolver3D {
                 if let BoundaryKind3D::DiffuseWall {
                     temperature,
                     wall_velocity,
-                    ..
+                    accommodation,
                 } = config_bcs.north
                 {
                     sample_wall_reemission(
@@ -439,6 +430,7 @@ impl UgkwpSolver3D {
                         wall_velocity,
                         temperature,
                         r_gas,
+                        accommodation,
                         v,
                     );
                 } else {
@@ -448,12 +440,7 @@ impl UgkwpSolver3D {
             }
             // z
             if down_periodic && up_periodic {
-                while p[2] < oz {
-                    p[2] += lz;
-                }
-                while p[2] >= oz + lz {
-                    p[2] -= lz;
-                }
+                p[2] = crate::particles::wrap_periodic(p[2], oz, lz);
             } else if p[2] < oz {
                 if is_absorbing(&config_bcs.down) {
                     return false;
@@ -461,7 +448,7 @@ impl UgkwpSolver3D {
                 if let BoundaryKind3D::DiffuseWall {
                     temperature,
                     wall_velocity,
-                    ..
+                    accommodation,
                 } = config_bcs.down
                 {
                     sample_wall_reemission(
@@ -470,6 +457,7 @@ impl UgkwpSolver3D {
                         wall_velocity,
                         temperature,
                         r_gas,
+                        accommodation,
                         v,
                     );
                 } else {
@@ -483,7 +471,7 @@ impl UgkwpSolver3D {
                 if let BoundaryKind3D::DiffuseWall {
                     temperature,
                     wall_velocity,
-                    ..
+                    accommodation,
                 } = config_bcs.up
                 {
                     sample_wall_reemission(
@@ -492,6 +480,7 @@ impl UgkwpSolver3D {
                         wall_velocity,
                         temperature,
                         r_gas,
+                        accommodation,
                         v,
                     );
                 } else {
@@ -523,7 +512,6 @@ impl UgkwpSolver3D {
             };
         }
         let tau_per_cell: &[f64] = &self.tau_scratch;
-        let mut idx_to_collide = Vec::new();
         self.particles.mark_for_collision(
             &mut self.rng,
             |cell| {
@@ -535,9 +523,13 @@ impl UgkwpSolver3D {
                 }
             },
             dt,
-            &mut idx_to_collide,
+            &mut self.collision_indices,
         );
-        redraw_collided_particles(&mut self.particles, &idx_to_collide, &mut self.rng);
+        redraw_collided_particles(
+            &mut self.particles,
+            &mut self.collision_indices,
+            &mut self.rng,
+        );
 
         // Particles persist to the next step's recombine (into the wave
         // DISTRIBUTION). No end-of-step macro-field deposit: it would be
@@ -557,8 +549,18 @@ fn sample_wall_reemission(
     wall_velocity: [f64; 3],
     temperature: f64,
     r_gas: f64,
+    accommodation: f64,
     v: &mut [f64; 3],
 ) {
+    // The Maxwell wall mixes specular and diffuse events. Reflect the
+    // normal component in the wall frame, preserving tangential velocity.
+    if accommodation <= 0.0 || (accommodation < 1.0 && rng.uniform() >= accommodation) {
+        let normal_speed: f64 = (0..3).map(|d| (v[d] - wall_velocity[d]) * inward[d]).sum();
+        for d in 0..3 {
+            v[d] -= 2.0 * normal_speed * inward[d];
+        }
+        return;
+    }
     let rt = r_gas * temperature;
     let std_dev = rt.max(0.0).sqrt();
 
@@ -597,24 +599,15 @@ fn orthonormal_tangents(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
 
 /// Same moment-matched batched redraw as `coupled::redraw_collided_particles`,
 /// generalized to 3 velocity components, DOF=3 directly (no zeta term).
-fn redraw_collided_particles(particles: &mut Particles3D, indices: &[usize], rng: &mut Rng) {
+fn redraw_collided_particles(particles: &mut Particles3D, indices: &mut [usize], rng: &mut Rng) {
     if indices.is_empty() {
         return;
     }
-    use std::collections::HashMap;
-    let mut by_cell: HashMap<u32, Vec<usize>> = HashMap::new();
-    for &i in indices {
-        by_cell.entry(particles.cell[i]).or_default().push(i);
-    }
-
-    for (_cell, idxs) in by_cell {
-        let n = idxs.len();
-        if n == 0 {
-            continue;
-        }
+    indices.sort_unstable_by_key(|&i| (particles.cell[i], i));
+    for idxs in indices.chunk_by(|&a, &b| particles.cell[a] == particles.cell[b]) {
         let mut mass = 0.0;
         let mut mom = [0.0, 0.0, 0.0];
-        for &i in &idxs {
+        for &i in idxs {
             let w = particles.weight[i];
             mass += w;
             mom[0] += w * particles.vel[i][0];
@@ -626,7 +619,7 @@ fn redraw_collided_particles(particles: &mut Particles3D, indices: &[usize], rng
         }
         let u = [mom[0] / mass, mom[1] / mass, mom[2] / mass];
         let mut e2 = 0.0;
-        for &i in &idxs {
+        for &i in idxs {
             let w = particles.weight[i];
             let cx = particles.vel[i][0] - u[0];
             let cy = particles.vel[i][1] - u[1];
@@ -643,25 +636,25 @@ fn redraw_collided_particles(particles: &mut Particles3D, indices: &[usize], rng
         let rt = (e2 / mass) / 3.0;
         let std_dev = rt.max(0.0).sqrt();
 
-        for &i in &idxs {
+        for &i in idxs {
             particles.vel[i][0] = u[0] + std_dev * rng.normal();
             particles.vel[i][1] = u[1] + std_dev * rng.normal();
             particles.vel[i][2] = u[2] + std_dev * rng.normal();
         }
         let mut mom2 = [0.0, 0.0, 0.0];
-        for &i in &idxs {
+        for &i in idxs {
             mom2[0] += particles.weight[i] * particles.vel[i][0];
             mom2[1] += particles.weight[i] * particles.vel[i][1];
             mom2[2] += particles.weight[i] * particles.vel[i][2];
         }
         let u2 = [mom2[0] / mass, mom2[1] / mass, mom2[2] / mass];
-        for &i in &idxs {
+        for &i in idxs {
             particles.vel[i][0] += u[0] - u2[0];
             particles.vel[i][1] += u[1] - u2[1];
             particles.vel[i][2] += u[2] - u2[2];
         }
         let mut e3 = 0.0;
-        for &i in &idxs {
+        for &i in idxs {
             let w = particles.weight[i];
             let cx = particles.vel[i][0] - u[0];
             let cy = particles.vel[i][1] - u[1];
@@ -670,7 +663,7 @@ fn redraw_collided_particles(particles: &mut Particles3D, indices: &[usize], rng
         }
         if e3 > 1e-300 {
             let scale = (e2 / e3).sqrt();
-            for &i in &idxs {
+            for &i in idxs {
                 let cx = (particles.vel[i][0] - u[0]) * scale;
                 let cy = (particles.vel[i][1] - u[1]) * scale;
                 let cz = (particles.vel[i][2] - u[2]) * scale;
@@ -788,6 +781,47 @@ mod tests {
             }
         }
         solver.wave.update_moments();
+    }
+
+    #[test]
+    fn zero_accommodation_reflects_only_the_normal_velocity_3d() {
+        let mut v = [2., -3., 5.];
+        sample_wall_reemission(
+            &mut Rng::new(42),
+            [0., 0., -1.],
+            [2., 4., 0.],
+            300.,
+            287.,
+            0.,
+            &mut v,
+        );
+        assert_eq!(v, [2., -3., -5.]);
+    }
+
+    #[test]
+    fn coupled_solver_respects_wave_scheme_in_both_kernels() {
+        let config = periodic_case(3, 2, 2, 0.02);
+        let (nodes, weights) =
+            crate::VelocityGrid3D::gauss_hermite(config.gas.r_gas, 300., [0.; 3], 6);
+        for kernel in [FluxKernel3D::Dugks, FluxKernel3D::Ugkwp] {
+            let dist = Distribution3D::zeros(config.grid.ncells(), nodes.clone(), weights.clone());
+            let mut solver = UgkwpSolver3D::new(&config, dist, 123);
+            solver.kernel = kernel;
+            solver.kn_threshold = f64::INFINITY;
+            solver.wave.scheme = crate::TimeScheme::Rk4;
+            init_uniform(&mut solver, 1., [0.; 3], 300.);
+            for f in &mut solver.wave.dist.f[..solver.wave.dist.nv] {
+                *f *= 1.05;
+            }
+            solver.wave.update_moments();
+            let mut reference = DugksSolver3D::new(&config, solver.wave.dist.clone());
+            reference.update_moments();
+            reference.scheme = crate::TimeScheme::Rk4;
+            let dt = reference.cfl_dt(0.2);
+            reference.step_scheme(dt, &config.bcs);
+            solver.step(dt, &config.bcs);
+            assert_eq!(solver.wave.dist.f, reference.dist.f);
+        }
     }
 
     #[test]

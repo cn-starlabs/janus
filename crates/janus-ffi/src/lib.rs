@@ -4,15 +4,11 @@
 //! from multiple threads. Blender's addon runs the solver on a worker thread and
 //! only reads field pointers on the main thread between steps.
 
-use janus_core::config::{BoundaryKind, CaseConfig, Edge};
-use janus_core::distribution::Distribution;
+use janus_core::config::CaseConfig;
 use janus_io::writer::{FieldData, NamedField, ParticleBlock};
 use janus_io::JvtkWriter;
-use janus_kinetic::coupled::{FluxKernel, UgkwpSolver};
-use janus_kinetic::kn::update_kn_loc;
-use janus_kinetic::maxwellian::{gh_equilibrium, DOF};
-use janus_kinetic::solver::TimeScheme;
-use janus_kinetic::velocity_grid::VelocityGrid2D;
+use janus_kinetic::case::SimulationCase;
+use janus_kinetic::{TimeScheme, UgkwpSolver};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
@@ -45,7 +41,7 @@ pub struct JanusGridInfo {
 pub struct SolverHandle {
     pub solver: UgkwpSolver,
     pub config: CaseConfig,
-    pub mu_scratch: Vec<f64>,
+    max_distribution_mib: u64,
     pub particle_density_scratch: Vec<f64>,
     pub temperature_scratch: Vec<f64>,
     pub output_dir: Option<std::path::PathBuf>,
@@ -65,190 +61,27 @@ fn clear_error() {
     LAST_ERROR.with(|e| *e.borrow_mut() = None);
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Default)]
 struct SolverCreateJson {
-    config: CaseConfig,
-    #[serde(default)]
-    initial: InitialConditionJson,
-    #[serde(default)]
-    velocity_grid: VelocityGridJson,
-    #[serde(default)]
-    scene: Option<SceneJson>,
-    #[serde(default)]
-    time_scheme: TimeSchemeJson,
-    #[serde(default = "default_kernel")]
-    kernel: String,
-    #[serde(default = "default_seed")]
-    seed: u64,
-    #[serde(default = "default_kn_threshold")]
-    kn_threshold: f64,
+    #[serde(flatten)]
+    case: SimulationCase,
     #[serde(default)]
     output_dir: Option<String>,
 }
 
-fn default_kernel() -> String {
-    "ugkwp".to_string()
-}
-
-fn default_seed() -> u64 {
-    12345
-}
-
-fn default_kn_threshold() -> f64 {
-    janus_kinetic::coupled::DEFAULT_KN_THRESHOLD
-}
-
-#[derive(Serialize, Deserialize, Default, Clone)]
-struct SceneJson {
-    #[serde(default)]
-    boundary_tags: Vec<BoundaryTagJson>,
-}
-
-/// Time integration scheme selector (passed from Blender configuration).
-#[derive(Serialize, Deserialize, Default, Clone, Debug)]
-struct TimeSchemeJson {
-    /// One of: "euler" (default), "rk2", "rk4".
-    #[serde(default)]
-    scheme: String,
-}
-
-impl TimeSchemeJson {
-    fn to_time_scheme(&self) -> TimeScheme {
-        match self.scheme.to_lowercase().as_str() {
-            "rk2" => TimeScheme::Rk2,
-            "rk4" => TimeScheme::Rk4,
-            _ => TimeScheme::Euler, // default
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize, Default, Clone)]
-struct BoundaryTagJson {
-    #[serde(default)]
-    role: String,
-    #[serde(default)]
-    kind: String,
-    #[serde(default)]
-    temperature: Option<f64>,
-    #[serde(default)]
-    velocity: Option<[f64; 2]>,
-}
-
-#[derive(Serialize, Deserialize, Default)]
-struct InitialConditionJson {
-    #[serde(default = "default_rho")]
-    rho: f64,
-    #[serde(default = "default_temperature")]
-    temperature: f64,
-    #[serde(default)]
-    velocity: [f64; 2],
-}
-
-#[derive(Serialize, Deserialize)]
-struct VelocityGridJson {
-    #[serde(default = "default_vmax")]
-    v_max: f64,
-    #[serde(default = "default_nv")]
-    n_per_dim: usize,
-}
-
-impl Default for VelocityGridJson {
-    fn default() -> Self {
-        Self {
-            v_max: default_vmax(),
-            n_per_dim: default_nv(),
-        }
-    }
-}
-
-fn default_rho() -> f64 {
-    1.0
-}
-fn default_temperature() -> f64 {
-    300.0
-}
-fn default_vmax() -> f64 {
-    1800.0
-}
-fn default_nv() -> usize {
-    25
-}
-
 fn build_solver(json: &SolverCreateJson) -> Result<SolverHandle, String> {
-    let mut config = json.config.clone();
-    apply_scene_boundary_tags(&mut config, json.scene.as_ref());
-
-    // Security Hardening: parameter caps & input validation
+    let (config, solver) = json.case.build()?;
     let ncells = config.grid.ncells();
-    if ncells == 0 || ncells > 4096 * 4096 {
-        return Err(format!("grid cell count exceeds safety limit: {ncells}"));
-    }
-    if json.velocity_grid.n_per_dim == 0 || json.velocity_grid.n_per_dim > 128 {
-        return Err(format!(
-            "velocity grid resolution exceeds safety limit: {}",
-            json.velocity_grid.n_per_dim
-        ));
-    }
-    let rho0 = json.initial.rho;
-    if !rho0.is_finite() || rho0 <= 0.0 {
-        return Err(format!(
-            "initial density must be positive and finite: {rho0}"
-        ));
-    }
-    let t0 = json.initial.temperature;
-    if !t0.is_finite() || t0 <= 0.0 {
-        return Err(format!(
-            "initial temperature must be positive and finite: {t0}"
-        ));
-    }
-    let u0 = json.initial.velocity;
-    if !u0[0].is_finite() || !u0[1].is_finite() {
-        return Err(format!("initial velocity must be finite: {:?}", u0));
-    }
-
-    let (vgrid, vw) =
-        VelocityGrid2D::simpson(json.velocity_grid.v_max, json.velocity_grid.n_per_dim);
-    let mut dist = Distribution::zeros(ncells, vgrid, vw);
-    let r_gas = config.gas.r_gas;
-    for c in 0..ncells {
-        for (k, v) in dist.vgrid.iter().enumerate() {
-            let (g, h) = gh_equilibrium(rho0, u0, t0, r_gas, *v);
-            dist.f[c * dist.nv + k] = g;
-            dist.h[c * dist.nv + k] = h;
-        }
-    }
-    let mut solver = UgkwpSolver::new(&config, dist, json.seed);
-    solver.kn_threshold = json.kn_threshold;
-
-    let kernel_str = json.kernel.trim().to_lowercase();
-    if kernel_str == "dugks" {
-        solver.kernel = FluxKernel::Dugks;
-    } else if kernel_str == "ugkwp" || kernel_str.is_empty() {
-        solver.kernel = FluxKernel::Ugkwp;
-    } else {
-        return Err(format!(
-            "unknown flux kernel '{}' (supported: 'ugkwp', 'dugks')",
-            json.kernel
-        ));
-    }
-
-    solver.wave.update_moments();
-    // Apply selected time scheme (Euler, RK2, RK4)
-    solver.wave.scheme = json.time_scheme.to_time_scheme();
-    let mu_scratch = vec![0.0; ncells];
     let particle_density_scratch = vec![0.0; ncells];
     let temperature_scratch = vec![0.0; ncells];
 
-    // Path sandboxing setup
-    let output_dir: Option<std::path::PathBuf> = if let Some(ref dir) = json.output_dir {
-        let p = std::path::Path::new(dir);
-        let abs = if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            std::env::current_dir().unwrap_or_default().join(p)
-        };
-        let _ = std::fs::create_dir_all(&abs);
-        Some(abs.canonicalize().ok().unwrap_or(abs))
+    let output_dir = if let Some(dir) = json.output_dir.as_deref().filter(|p| !p.is_empty()) {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create output directory {dir}: {e}"))?;
+        Some(
+            std::fs::canonicalize(dir)
+                .map_err(|e| format!("cannot resolve output directory {dir}: {e}"))?,
+        )
     } else {
         None
     };
@@ -256,81 +89,11 @@ fn build_solver(json: &SolverCreateJson) -> Result<SolverHandle, String> {
     Ok(SolverHandle {
         solver,
         config,
-        mu_scratch,
+        max_distribution_mib: json.case.max_distribution_mib,
         particle_density_scratch,
         temperature_scratch,
         output_dir,
     })
-}
-
-fn apply_scene_boundary_tags(config: &mut CaseConfig, scene: Option<&SceneJson>) {
-    let Some(scene) = scene else {
-        return;
-    };
-
-    for tag in &scene.boundary_tags {
-        let Some(edge) = (match tag.role.as_str() {
-            "west" => Some(Edge::West),
-            "east" => Some(Edge::East),
-            "south" => Some(Edge::South),
-            "north" => Some(Edge::North),
-            _ => None,
-        }) else {
-            continue;
-        };
-
-        let kind = match tag.kind.trim().to_lowercase().as_str() {
-            "diffusewall" | "wall" => BoundaryKind::DiffuseWall {
-                temperature: tag.temperature.unwrap_or(300.0),
-                wall_velocity: tag.velocity.unwrap_or([0.0, 0.0]),
-                accommodation: 1.0,
-            },
-            "specularwall" => BoundaryKind::SpecularWall,
-            "velocityinlet" => BoundaryKind::VelocityInlet {
-                velocity: tag.velocity.unwrap_or([0.0, 0.0]),
-                density: 1.0,
-                temperature: tag.temperature.unwrap_or(300.0),
-            },
-            "pressureinlet" => BoundaryKind::PressureInlet {
-                pressure: 1.0,
-                temperature: tag.temperature.unwrap_or(300.0),
-            },
-            "outlet" => BoundaryKind::Outlet,
-            "symmetry" => BoundaryKind::Symmetry,
-            "periodic" => BoundaryKind::Periodic,
-            _ => continue,
-        };
-
-        match edge {
-            Edge::West => config.bcs.west = kind,
-            Edge::East => config.bcs.east = kind,
-            Edge::South => config.bcs.south = kind,
-            Edge::North => config.bcs.north = kind,
-        }
-    }
-}
-
-fn update_kn_and_mu(handle: &mut SolverHandle) {
-    let ncells = handle.solver.wave.grid.ncells();
-    if handle.mu_scratch.len() != ncells {
-        handle.mu_scratch.resize(ncells, 0.0);
-    }
-    let r_gas = handle.solver.wave.gas_r;
-    for c in 0..ncells {
-        let t = handle.solver.wave.fields.temperature(c, r_gas, DOF);
-        handle.mu_scratch[c] = janus_core::units::vhs_viscosity(
-            t,
-            handle.solver.wave.mu_ref,
-            handle.solver.wave.t_ref,
-            handle.solver.wave.omega,
-        );
-    }
-    update_kn_loc(
-        &handle.solver.wave.grid,
-        &mut handle.solver.wave.fields,
-        &handle.mu_scratch,
-        r_gas,
-    );
 }
 
 fn kn_range(fields: &janus_core::fields::MacroFields) -> [f64; 2] {
@@ -349,13 +112,13 @@ fn kn_range(fields: &janus_core::fields::MacroFields) -> [f64; 2] {
     }
 }
 
-fn temperature_field(solver: &UgkwpSolver) -> Vec<f64> {
-    let n = solver.wave.grid.ncells();
-    let mut t = vec![0.0; n];
-    for c in 0..n {
-        t[c] = solver.wave.fields.temperature(c, solver.wave.gas_r, DOF);
+fn temperature_field(solver: &UgkwpSolver, out: &mut [f64]) {
+    for (c, t) in out.iter_mut().enumerate() {
+        *t = solver
+            .wave
+            .fields
+            .temperature(c, solver.wave.gas_r, solver.wave.dof_total);
     }
-    t
 }
 
 /// Returns `JANUS_FFI_API_VERSION`.
@@ -426,20 +189,19 @@ pub extern "C" fn janus_solver_step(handle: *mut SolverHandle, dt: f64) -> c_int
         set_error("handle is null");
         return -1;
     }
-    if !(dt > 0.0) {
+    if !dt.is_finite() || dt <= 0.0 {
         set_error("dt must be positive");
         return -1;
     }
     let h = unsafe { &mut *handle };
     h.solver.step(dt, &h.config.bcs);
-    update_kn_and_mu(h);
     0
 }
 
 /// CFL-limited timestep suggestion.
 #[no_mangle]
 pub extern "C" fn janus_solver_cfl_dt(handle: *const SolverHandle, cfl: f64) -> f64 {
-    if handle.is_null() || !(cfl > 0.0) {
+    if handle.is_null() || !cfl.is_finite() || cfl <= 0.0 {
         return 0.0;
     }
     let h = unsafe { &*handle };
@@ -482,7 +244,7 @@ pub extern "C" fn janus_solver_set_scheme(handle: *mut SolverHandle, scheme: c_i
         return -1;
     }
     let h = unsafe { &mut *handle };
-    h.solver.wave.scheme = match scheme {
+    let selected = match scheme {
         0 => TimeScheme::Euler,
         1 => TimeScheme::Rk2,
         2 => TimeScheme::Rk4,
@@ -493,6 +255,16 @@ pub extern "C" fn janus_solver_set_scheme(handle: *mut SolverHandle, scheme: c_i
             return -1;
         }
     };
+    if let Err(message) = janus_kinetic::case::check_distribution_budget(
+        h.config.grid.ncells(),
+        h.solver.wave.dist.nv,
+        selected,
+        h.max_distribution_mib,
+    ) {
+        set_error(message);
+        return -1;
+    }
+    h.solver.wave.scheme = selected;
     0
 }
 
@@ -545,7 +317,7 @@ pub extern "C" fn janus_solver_field_view(
             if h.temperature_scratch.len() != ncells {
                 h.temperature_scratch.resize(ncells, 0.0);
             }
-            h.temperature_scratch = temperature_field(&h.solver);
+            temperature_field(&h.solver, &mut h.temperature_scratch);
             (h.temperature_scratch.as_ptr(), ncells)
         }
         "p_free" => {
@@ -605,21 +377,28 @@ pub extern "C" fn janus_solver_write_jvtk(
         set_error("path contains parent directory traversal (..)");
         return -1;
     }
-    if let Some(ref allowed) = h.output_dir {
-        let abs_target = if target_path.is_absolute() {
-            target_path.to_path_buf()
-        } else {
-            allowed.join(target_path)
-        };
-        if !abs_target.starts_with(allowed) {
+    // Use the resolved destination for both validation and writing. Relative
+    // names are relative to the configured directory, not the host process.
+    let destination = if let Some(allowed) = &h.output_dir {
+        let path = allowed.join(target_path);
+        let Some(parent) = path.parent().and_then(|p| p.canonicalize().ok()) else {
             set_error(format!(
-                "path is outside the configured output directory: {path_str}"
+                "cannot resolve output parent directory: {path_str}"
+            ));
+            return -1;
+        };
+        if !parent.starts_with(allowed) || path.is_symlink() || path.file_name().is_none() {
+            set_error(format!(
+                "invalid output path in configured directory: {path_str}"
             ));
             return -1;
         }
-    }
+        path
+    } else {
+        target_path.to_owned()
+    };
 
-    let temp = temperature_field(&h.solver);
+    temperature_field(&h.solver, &mut h.temperature_scratch);
     let rho = &h.solver.wave.fields.rho;
     let mom_x = &h.solver.wave.fields.mom[0];
     let mom_y = &h.solver.wave.fields.mom[1];
@@ -627,8 +406,8 @@ pub extern "C" fn janus_solver_write_jvtk(
     let kn_loc = &h.solver.wave.fields.kn_loc;
     let p_free = h.solver.p_free();
 
-    let mut particle_density = vec![0.0; h.solver.wave.grid.ncells()];
-    h.solver.particle_count_density(&mut particle_density);
+    h.solver
+        .particle_count_density(&mut h.particle_density_scratch);
 
     let fields = vec![
         NamedField {
@@ -659,7 +438,7 @@ pub extern "C" fn janus_solver_write_jvtk(
         NamedField {
             name: "temperature".into(),
             comps: 1,
-            data: FieldData::F64(&temp),
+            data: FieldData::F64(&h.temperature_scratch),
         },
         NamedField {
             name: "p_free".into(),
@@ -669,7 +448,7 @@ pub extern "C" fn janus_solver_write_jvtk(
         NamedField {
             name: "particle_count_density".into(),
             comps: 1,
-            data: FieldData::F64(&particle_density),
+            data: FieldData::F64(&h.particle_density_scratch),
         },
     ];
 
@@ -699,7 +478,7 @@ pub extern "C" fn janus_solver_write_jvtk(
     let g = h.solver.wave.grid;
     let kn_rng = kn_range(&h.solver.wave.fields);
     if let Err(e) = JvtkWriter::write_file(
-        path_str,
+        destination,
         [g.nx, g.ny, 1],
         [g.dx, g.dy, 1.0],
         [g.origin[0], g.origin[1], 0.0],
@@ -725,37 +504,7 @@ pub extern "C" fn janus_default_case_json() -> *const c_char {
     DEFAULT_JSON.with(|cell| {
         let mut borrow = cell.borrow_mut();
         if borrow.is_none() {
-            use janus_core::config::{BoundaryAssignment, BoundaryKind, GasProperties};
-            use janus_core::grid::Grid2D;
-            let nx = 20usize;
-            let ny = 20usize;
-            let gas = GasProperties::monatomic_default();
-            let grid = Grid2D::new(nx, ny, 1.0e-3 / nx as f64, 1.0e-3 / ny as f64, [0.0, 0.0]);
-            let bcs = BoundaryAssignment {
-                west: BoundaryKind::Periodic,
-                east: BoundaryKind::Periodic,
-                south: BoundaryKind::DiffuseWall {
-                    temperature: 300.0,
-                    wall_velocity: [0.0, 0.0],
-                    accommodation: 1.0,
-                },
-                north: BoundaryKind::DiffuseWall {
-                    temperature: 300.0,
-                    wall_velocity: [50.0, 0.0],
-                    accommodation: 1.0,
-                },
-            };
-            let cfg = SolverCreateJson {
-                config: CaseConfig { grid, bcs, gas },
-                initial: InitialConditionJson::default(),
-                velocity_grid: VelocityGridJson::default(),
-                scene: None,
-                time_scheme: TimeSchemeJson::default(),
-                kernel: default_kernel(),
-                seed: default_seed(),
-                kn_threshold: default_kn_threshold(),
-                output_dir: None,
-            };
+            let cfg = SolverCreateJson::default();
             let json = serde_json::to_string_pretty(&cfg).expect("default case serializes");
             *borrow = Some(CString::new(json).expect("no interior nul in json"));
         }
@@ -766,6 +515,57 @@ pub extern "C" fn janus_default_case_json() -> *const c_char {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_json_creates_live_solver_and_reuses_temperature_storage() {
+        let handle = janus_solver_create(janus_default_case_json());
+        assert!(!handle.is_null());
+        let mut view = JanusFieldView {
+            data: ptr::null(),
+            len: 0,
+        };
+        let temperature = c"temperature";
+        assert_eq!(
+            janus_solver_field_view(handle, temperature.as_ptr(), &mut view),
+            0
+        );
+        assert_eq!(view.len, 400);
+        let first = view.data;
+        // SAFETY: the live handle owns 400 initialized cell values.
+        assert!((unsafe { *first } - 300.).abs() < 2.);
+        assert_eq!(
+            janus_solver_field_view(handle, temperature.as_ptr(), &mut view),
+            0
+        );
+        assert_eq!(first, view.data);
+        assert_eq!(janus_solver_step(handle, f64::INFINITY), -1);
+        janus_solver_destroy(handle);
+    }
+
+    #[test]
+    fn invalid_simpson_resolution_returns_an_ffi_error() {
+        // SAFETY: the default JSON is a non-null thread-local C string.
+        let bytes = unsafe { CStr::from_ptr(janus_default_case_json()) }.to_bytes();
+        let mut json: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        json["velocity_grid"]["n_per_dim"] = serde_json::json!(4);
+        let text = CString::new(json.to_string()).unwrap();
+        assert!(janus_solver_create(text.as_ptr()).is_null());
+        assert!(!janus_last_error().is_null());
+        // SAFETY: the last error remains valid until the next API call.
+        assert!(unsafe { CStr::from_ptr(janus_last_error()) }
+            .to_str()
+            .unwrap()
+            .contains("odd"));
+    }
+
+    #[test]
+    fn live_scheme_switch_respects_distribution_budget() {
+        let mut input = SolverCreateJson::default();
+        input.case.max_distribution_mib = 8;
+        let mut handle = build_solver(&input).unwrap();
+        assert_eq!(janus_solver_set_scheme(&mut handle, 2), -1);
+        assert_eq!(handle.solver.wave.scheme, TimeScheme::Euler);
+    }
 
     #[test]
     fn scene_boundary_tags_override_edge_config() {
@@ -800,8 +600,7 @@ mod tests {
         }"#;
 
         let parsed: SolverCreateJson = serde_json::from_str(payload).unwrap();
-        let mut config = parsed.config.clone();
-        apply_scene_boundary_tags(&mut config, parsed.scene.as_ref());
+        let config = parsed.case.resolved_config();
 
         match config.bcs.north {
             janus_core::config::BoundaryKind::DiffuseWall {
